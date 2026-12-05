@@ -26,6 +26,7 @@ extern "C" {
 // local includes
 #include <src/audio.h>
 #include <src/config.h>
+#include <src/platform/common.h>
 #include <src/rtsp.h>
 #include <src/video.h>
 
@@ -144,11 +145,56 @@ TEST(RtspResponseTest, CommonDispatcherPreservesResponsesWithoutServerContext) {
     if (handler == &rtsp_stream::cmd_describe) {
       EXPECT_NE(response.find("a=x-ss-general.featureFlags:"), std::string::npos);
       EXPECT_NE(response.find("a=x-ss-general.encryptionSupported:"), std::string::npos);
+      EXPECT_EQ(response.find("a=x-ss-general.penBarrelRoll:1") != std::string::npos, platf::supports_pen_barrel_roll());
       EXPECT_NE(response.find("a=fmtp:97 surround-params="), std::string::npos);
     } else {
       EXPECT_TRUE(response.ends_with("\r\n\r\n"));
     }
   }
+}
+
+namespace {
+  /**
+   * @brief Run DESCRIBE against a loopback socket.
+   * @return Full RTSP response text.
+   */
+  std::string describe_response() {
+    using boost::asio::ip::tcp;
+
+    boost::asio::io_context io;
+    tcp::acceptor acceptor {io, {boost::asio::ip::address_v4::loopback(), 0}};
+    tcp::socket client {io};
+    client.connect(acceptor.local_endpoint());
+    auto server_socket = acceptor.accept();
+
+    rtsp_stream::launch_session_t session {};
+    rtsp_stream::msg_t request {new RTSP_MESSAGE {}};
+    rtsp_stream::cmd_describe(nullptr, server_socket, session, std::move(request));
+    server_socket.shutdown(tcp::socket::shutdown_send);
+
+    std::string response;
+    boost::system::error_code read_error;
+    boost::asio::read(client, boost::asio::dynamic_buffer(response), read_error);
+    EXPECT_EQ(read_error, boost::asio::error::eof);
+    return response;
+  }
+}  // namespace
+
+/**
+ * @brief Pen barrel roll is advertised only when native pen input can forward it.
+ */
+TEST(RtspDescribeTest, AdvertisesPenBarrelRollOnlyWithNativePenInput) {
+  const auto original_input = config::input;
+
+  config::input.native_pen_touch = false;
+  EXPECT_FALSE(platf::supports_pen_barrel_roll());
+  EXPECT_EQ(describe_response().find("a=x-ss-general.penBarrelRoll"), std::string::npos);
+
+  config::input.native_pen_touch = true;
+  const auto advertised = describe_response().find("a=x-ss-general.penBarrelRoll:1") != std::string::npos;
+  EXPECT_EQ(advertised, platf::supports_pen_barrel_roll());
+
+  config::input = original_input;
 }
 
 /**

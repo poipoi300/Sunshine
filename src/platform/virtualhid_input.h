@@ -112,6 +112,14 @@ namespace platf::virtualhid {
   std::unique_ptr<lvh::Runtime> create_runtime(lvh::BackendKind backend = lvh::BackendKind::platform_default);
 
   /**
+   * @brief Report whether native pen input can forward barrel roll on a backend.
+   *
+   * @param capabilities Backend capabilities to check.
+   * @return True when native pen input is enabled and pen tablets report twist.
+   */
+  bool supports_pen_barrel_roll(const lvh::BackendCapabilities &capabilities);
+
+  /**
    * @brief Return static gamepad choices for config validation.
    *
    * @return Supported gamepad choices.

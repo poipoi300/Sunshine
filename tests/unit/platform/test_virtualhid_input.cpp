@@ -1036,6 +1036,56 @@ TEST_F(VirtualHidDeviceTest, TranslatesTouchscreenLifecycleAndGeometry) {
   platf::virtualhid::touch_update(*client(), viewport, touch);
 }
 
+TEST_F(VirtualHidDeviceTest, ForwardsPenBarrelRollAsTwist) {
+  const platf::touch_port_t viewport {0, 0, 1000, 500, 1000, 500, 0, 0, "HDMI-A-1"};
+  platf::pen_input_t pen {
+    LI_TOUCH_EVENT_MOVE,
+    LI_TOOL_TYPE_PEN,
+    0,
+    30,
+    90,
+    0.5F,
+    0.5F,
+    0.5F,
+    0.0F,
+    0.0F,
+  };
+  EXPECT_EQ(pen.barrelRoll, LI_ROT_UNKNOWN);
+  platf::virtualhid::pen_update(*client(), viewport, pen);
+  EXPECT_LT(client()->pen->last_submitted_tool().twist, 0.0F);
+
+  pen.barrelRoll = 275;
+  platf::virtualhid::pen_update(*client(), viewport, pen);
+  auto state = client()->pen->last_submitted_tool();
+  EXPECT_FLOAT_EQ(state.twist, 275.0F);
+  // Barrel roll is independent of the azimuth carried in rotation.
+  EXPECT_NEAR(state.tilt_x, -30.0F, 0.5F);
+
+  pen.barrelRoll = 360 + 15;
+  platf::virtualhid::pen_update(*client(), viewport, pen);
+  EXPECT_FLOAT_EQ(client()->pen->last_submitted_tool().twist, 15.0F);
+}
+
+TEST_F(VirtualHidDeviceTest, AdvertisesPenBarrelRollOnlyWithNativePenTwist) {
+  lvh::BackendCapabilities capabilities;
+  capabilities.supports_pen_tablet = true;
+  capabilities.supports_pen_twist = true;
+
+  config::input.native_pen_touch = true;
+  EXPECT_TRUE(platf::virtualhid::supports_pen_barrel_roll(capabilities));
+
+  config::input.native_pen_touch = false;
+  EXPECT_FALSE(platf::virtualhid::supports_pen_barrel_roll(capabilities));
+
+  config::input.native_pen_touch = true;
+  capabilities.supports_pen_twist = false;
+  EXPECT_FALSE(platf::virtualhid::supports_pen_barrel_roll(capabilities));
+
+  capabilities.supports_pen_twist = true;
+  capabilities.supports_pen_tablet = false;
+  EXPECT_FALSE(platf::virtualhid::supports_pen_barrel_roll(capabilities));
+}
+
 TEST_F(VirtualHidDeviceTest, TranslatesPenButtonsToolsAndTransitions) {
   const platf::touch_port_t viewport {1, 2, 1000, 500, 1000, 500, 0, 0, "HDMI-A-1"};
   platf::pen_input_t pen {

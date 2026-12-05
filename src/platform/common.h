@@ -515,6 +515,7 @@ namespace platf {
     float pressureOrDistance;  ///< Distance for hover and pressure for contact.
     float contactAreaMajor;  ///< Major axis of the reported contact area.
     float contactAreaMinor;  ///< Minor axis of the reported contact area.
+    std::uint16_t barrelRoll = LI_ROT_UNKNOWN;  ///< Clockwise rotation around the stylus axis in degrees (0..359), or LI_ROT_UNKNOWN.
   };
 
   /**
@@ -1363,6 +1364,14 @@ namespace platf {
    * @return Capability flags.
    */
   platform_caps::caps_t get_capabilities();
+
+  /**
+   * @brief Report whether pen barrel roll can reach the host pen device.
+   *
+   * Advertised to clients as x-ss-general.penBarrelRoll, separately from the feature flags.
+   * @return True when SS_PEN_BARREL_ROLL_PACKET roll values are forwarded.
+   */
+  bool supports_pen_barrel_roll();
 
   constexpr auto SERVICE_NAME = "Sunshine";  ///< mDNS service instance name advertised for GameStream discovery.
   constexpr auto SERVICE_TYPE = "_nvstream._tcp";  ///< mDNS service type advertised for GameStream discovery.

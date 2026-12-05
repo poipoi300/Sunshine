@@ -220,6 +220,7 @@ TEST(InputPacketValidationTest, EnforcesEveryFixedPacketSize) {
     input_packet_spec_t {MULTI_CONTROLLER_MAGIC_GEN5, sizeof(NV_MULTI_CONTROLLER_PACKET)},
     input_packet_spec_t {SS_TOUCH_MAGIC, sizeof(SS_TOUCH_PACKET)},
     input_packet_spec_t {SS_PEN_MAGIC, sizeof(SS_PEN_PACKET)},
+    input_packet_spec_t {SS_PEN_BARREL_ROLL_MAGIC, sizeof(SS_PEN_BARREL_ROLL_PACKET)},
     input_packet_spec_t {SS_CONTROLLER_ARRIVAL_MAGIC, sizeof(SS_CONTROLLER_ARRIVAL_PACKET)},
     input_packet_spec_t {SS_CONTROLLER_TOUCH_MAGIC, sizeof(SS_CONTROLLER_TOUCH_PACKET)},
     input_packet_spec_t {SS_CONTROLLER_MOTION_MAGIC, sizeof(SS_CONTROLLER_MOTION_PACKET)},
@@ -271,6 +272,7 @@ TEST_F(InputGamepadSessionTest, RejectsMalformedBatchablePacketsAtQueueIngress) 
     input_packet_spec_t {MULTI_CONTROLLER_MAGIC_GEN5, sizeof(NV_MULTI_CONTROLLER_PACKET)},
     input_packet_spec_t {SS_TOUCH_MAGIC, sizeof(SS_TOUCH_PACKET)},
     input_packet_spec_t {SS_PEN_MAGIC, sizeof(SS_PEN_PACKET)},
+    input_packet_spec_t {SS_PEN_BARREL_ROLL_MAGIC, sizeof(SS_PEN_BARREL_ROLL_PACKET)},
     input_packet_spec_t {SS_CONTROLLER_TOUCH_MAGIC, sizeof(SS_CONTROLLER_TOUCH_PACKET)},
     input_packet_spec_t {SS_CONTROLLER_MOTION_MAGIC, sizeof(SS_CONTROLLER_MOTION_PACKET)},
   };
@@ -449,6 +451,22 @@ TEST_F(InputGamepadSessionTest, BatchesContinuousPacketsWithoutCrossingStateChan
   changed_pen = pen;
   changed_pen.toolType = 1;
   expect_packet_dispatches(pen, changed_pen, SS_PEN_MAGIC, 3);
+
+  SS_PEN_BARREL_ROLL_PACKET rolling_pen {};
+  rolling_pen.eventType = LI_TOUCH_EVENT_MOVE;
+  expect_packet_dispatches(rolling_pen, rolling_pen, SS_PEN_BARREL_ROLL_MAGIC, 1);
+  auto changed_rolling_pen = rolling_pen;
+  changed_rolling_pen.barrelRoll = util::endian::little<std::uint16_t>(90);
+  expect_packet_dispatches(rolling_pen, changed_rolling_pen, SS_PEN_BARREL_ROLL_MAGIC, 1);
+  changed_rolling_pen = rolling_pen;
+  changed_rolling_pen.eventType = LI_TOUCH_EVENT_DOWN;
+  expect_packet_dispatches(rolling_pen, changed_rolling_pen, SS_PEN_BARREL_ROLL_MAGIC, 3);
+  changed_rolling_pen = rolling_pen;
+  changed_rolling_pen.penButtons = 1;
+  expect_packet_dispatches(rolling_pen, changed_rolling_pen, SS_PEN_BARREL_ROLL_MAGIC, 3);
+  changed_rolling_pen = rolling_pen;
+  changed_rolling_pen.toolType = 1;
+  expect_packet_dispatches(rolling_pen, changed_rolling_pen, SS_PEN_BARREL_ROLL_MAGIC, 3);
 
   SS_CONTROLLER_TOUCH_PACKET controller_touch {};
   controller_touch.eventType = LI_TOUCH_EVENT_MOVE;
@@ -890,6 +908,89 @@ TEST_F(InputGamepadSessionTest, TranslatesEditingKeysToCanonicalKeycodes) {
     EXPECT_TRUE(event.pressed);
     input::testing::send_keyboard_packet(session, normalized_key, 0, non_normalized, true);
   }
+}
+
+TEST_F(InputGamepadSessionTest, RoutesPenBarrelRollToVirtualPenTwist) {
+  auto session_mail = std::make_shared<safe::mail_raw_t>();
+  auto stream_input = input::alloc(session_mail, "pen-barrel-roll-client");
+  ASSERT_NE(stream_input, nullptr);
+  auto &client = platf::virtualhid::get_client_context(input::testing::client_context(stream_input));
+  ASSERT_NE(client.pen, nullptr);
+  input::testing::set_input_task_sink([](std::shared_ptr<input::input_t>) {
+  });
+  const input::touch_port_t viewport {
+    {.offset_x = 0, .offset_y = 0, .width = 1920, .height = 1080, .logical_width = 1920, .logical_height = 1080, .env_offset_x = 0, .env_offset_y = 0, .output_name = "DP-1"},
+    1920,
+    1080,
+    0.0F,
+    0.0F,
+    1.0F,
+    1.0F,
+    1920,
+    1080,
+  };
+  session_mail->event<input::touch_port_t>(mail::touch_port)->raise(viewport);
+
+  const auto write_float = [](netfloat &target, float value) {
+    const auto bits = util::endian::little(std::bit_cast<std::uint32_t>(value));
+    std::memcpy(target, &bits, sizeof(bits));
+  };
+  const auto queue_packet = [&]<typename Packet>(Packet packet, std::uint32_t magic) {
+    packet.header.size = util::endian::big<std::uint32_t>(sizeof(packet) - sizeof(packet.header.size));
+    packet.header.magic = util::endian::little(magic);
+    std::vector<std::uint8_t> bytes(sizeof(packet));
+    std::memcpy(bytes.data(), &packet, sizeof(packet));
+    input::passthrough(stream_input, std::move(bytes));
+  };
+  const auto send_roll = [&](std::uint8_t event_type, std::uint16_t roll) {
+    SS_PEN_BARREL_ROLL_PACKET packet {};
+    packet.eventType = event_type;
+    packet.toolType = LI_TOOL_TYPE_PEN;
+    write_float(packet.x, 0.5F);
+    write_float(packet.y, 0.25F);
+    write_float(packet.pressureOrDistance, 0.75F);
+    packet.rotation = util::endian::little<std::uint16_t>(LI_ROT_UNKNOWN);
+    packet.tilt = LI_TILT_UNKNOWN;
+    packet.barrelRoll = util::endian::little(roll);
+    queue_packet(packet, SS_PEN_BARREL_ROLL_MAGIC);
+  };
+
+  send_roll(LI_TOUCH_EVENT_DOWN, 123);
+  input::testing::process_queued_messages(stream_input);
+  auto tool = client.pen->last_submitted_tool();
+  EXPECT_FLOAT_EQ(tool.twist, 123.0F);
+  EXPECT_FLOAT_EQ(tool.x, 0.5F);
+  EXPECT_FLOAT_EQ(tool.y, 0.25F);
+  EXPECT_FLOAT_EQ(tool.pressure, 0.75F);
+
+  // Rolls past a full turn wrap, and an unknown roll leaves the twist unchanged.
+  send_roll(LI_TOUCH_EVENT_MOVE, 400);
+  input::testing::process_queued_messages(stream_input);
+  EXPECT_FLOAT_EQ(client.pen->last_submitted_tool().twist, 40.0F);
+  send_roll(LI_TOUCH_EVENT_MOVE, LI_ROT_UNKNOWN);
+  input::testing::process_queued_messages(stream_input);
+  EXPECT_LT(client.pen->last_submitted_tool().twist, 0.0F);
+
+  // Queued moves batch into one update that keeps the latest roll.
+  const auto before_batch = client.pen->submit_count();
+  send_roll(LI_TOUCH_EVENT_MOVE, 10);
+  send_roll(LI_TOUCH_EVENT_MOVE, 20);
+  input::testing::process_queued_messages(stream_input);
+  EXPECT_EQ(client.pen->submit_count(), before_batch + 1);
+  EXPECT_FLOAT_EQ(client.pen->last_submitted_tool().twist, 20.0F);
+
+  // Legacy pen packets carry no roll.
+  SS_PEN_PACKET legacy {};
+  legacy.eventType = LI_TOUCH_EVENT_MOVE;
+  legacy.toolType = LI_TOOL_TYPE_PEN;
+  write_float(legacy.x, 0.5F);
+  write_float(legacy.y, 0.25F);
+  write_float(legacy.pressureOrDistance, 0.75F);
+  legacy.rotation = util::endian::little<std::uint16_t>(LI_ROT_UNKNOWN);
+  legacy.tilt = LI_TILT_UNKNOWN;
+  queue_packet(legacy, SS_PEN_MAGIC);
+  input::testing::process_queued_messages(stream_input);
+  EXPECT_LT(client.pen->last_submitted_tool().twist, 0.0F);
 }
 
 TEST_F(InputGamepadSessionTest, RetargetsNativeTouchAndPenWithoutApplyingTheMonitorOffsetTwice) {

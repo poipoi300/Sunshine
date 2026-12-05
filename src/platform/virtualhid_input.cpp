@@ -630,6 +630,10 @@ namespace platf::virtualhid {
     return lvh::Runtime::create(options);
   }
 
+  bool supports_pen_barrel_roll(const lvh::BackendCapabilities &capabilities) {
+    return config::input.native_pen_touch && capabilities.supports_pen_tablet && capabilities.supports_pen_twist;
+  }
+
   std::vector<supported_gamepad_t> static_supported_gamepads() {
     std::vector gamepads {
       supported_gamepad_t {"auto", true, ""},
@@ -1088,6 +1092,7 @@ namespace platf::virtualhid {
     state.distance = is_touching ? -1.0F : std::clamp(pen.pressureOrDistance, 0.0F, 1.0F);
     state.tilt_x = tilt_x;
     state.tilt_y = tilt_y;
+    state.twist = pen.barrelRoll == LI_ROT_UNKNOWN ? -1.0F : static_cast<float>(pen.barrelRoll % 360);
     state.transition = transition;
     state.viewport = pointer_viewport(touch_port);
     log_failure("submit libvirtualhid pen state"sv, context.pen->place_tool(state));
@@ -1127,6 +1132,14 @@ namespace platf::virtualhid {
 }  // namespace platf::virtualhid
 
 namespace platf {
+
+  bool supports_pen_barrel_roll() {
+    if (!config::input.native_pen_touch) {
+      return false;
+    }
+    const auto runtime = virtualhid::create_runtime();
+    return runtime && virtualhid::supports_pen_barrel_roll(runtime->capabilities());
+  }
 
 #ifndef _WIN32
   /**

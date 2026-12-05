@@ -628,6 +628,16 @@ namespace input {
   }
 
   /**
+   * @brief Prints a pen packet with barrel roll.
+   * @param packet The pen barrel roll packet.
+   */
+  void print(PSS_PEN_BARREL_ROLL_PACKET packet) {
+    // The barrel roll packet starts with the SS_PEN_PACKET fields
+    print((PSS_PEN_PACKET) packet);
+    BOOST_LOG(debug) << "barrelRoll ["sv << (uint32_t) util::endian::little(packet->barrelRoll) << ']';
+  }
+
+  /**
    * @brief Prints a controller arrival packet.
    * @param packet The controller arrival packet.
    */
@@ -725,6 +735,9 @@ namespace input {
         break;
       case SS_PEN_MAGIC:
         print((PSS_PEN_PACKET) payload);
+        break;
+      case SS_PEN_BARREL_ROLL_MAGIC:
+        print((PSS_PEN_BARREL_ROLL_PACKET) payload);
         break;
       case SS_CONTROLLER_ARRIVAL_MAGIC:
         print((PSS_CONTROLLER_ARRIVAL_PACKET) payload);
@@ -1555,11 +1568,14 @@ namespace input {
   }
 
   /**
-   * @brief Called to pass a pen message to the platform backend.
+   * @brief Pass a pen message to the platform backend.
+   * @tparam PenPacket Pointer type for a pen packet; both pen packet types share the SS_PEN_PACKET fields.
    * @param input The input context pointer.
    * @param packet The pen packet.
+   * @param barrel_roll Barrel roll in degrees, or LI_ROT_UNKNOWN.
    */
-  void passthrough(std::shared_ptr<input_t> &input, PSS_PEN_PACKET packet) {
+  template<typename PenPacket>
+  void pass_pen(std::shared_ptr<input_t> &input, PenPacket packet, std::uint16_t barrel_roll) {
     const auto pointer_data = prepare_absolute_pointer_data(input, packet);
     if (!pointer_data) {
       return;
@@ -1576,9 +1592,28 @@ namespace input {
       from_clamped_netfloat(packet->pressureOrDistance, 0.0f, 1.0f),
       pointer_data->contact_area.first,
       pointer_data->contact_area.second,
+      barrel_roll == LI_ROT_UNKNOWN ? barrel_roll : static_cast<std::uint16_t>(barrel_roll % 360),
     };
 
     platf::pen_update(input->client_context.get(), pointer_data->touch_port, pen);
+  }
+
+  /**
+   * @brief Called to pass a pen message to the platform backend.
+   * @param input The input context pointer.
+   * @param packet The pen packet.
+   */
+  void passthrough(std::shared_ptr<input_t> &input, PSS_PEN_PACKET packet) {
+    pass_pen(input, packet, LI_ROT_UNKNOWN);
+  }
+
+  /**
+   * @brief Called to pass a pen message with barrel roll to the platform backend.
+   * @param input The input context pointer.
+   * @param packet The pen barrel roll packet.
+   */
+  void passthrough(std::shared_ptr<input_t> &input, PSS_PEN_BARREL_ROLL_PACKET packet) {
+    pass_pen(input, packet, util::endian::little(packet->barrelRoll));
   }
 
   /**
@@ -1790,6 +1825,11 @@ namespace input {
     gamepad.gamepad_state = gamepad_state;
   }
 
+  // Clients and other hosts already use this layout, so it must not change
+  static_assert(sizeof(SS_PEN_PACKET) == 36);
+  static_assert(sizeof(SS_PEN_BARREL_ROLL_PACKET) == 40);
+  static_assert(offsetof(SS_PEN_BARREL_ROLL_PACKET, barrelRoll) == sizeof(SS_PEN_PACKET));
+
   /**
    * @brief Validate the declared and available sizes of a fixed-size input packet.
    *
@@ -1852,6 +1892,8 @@ namespace input {
         return validate_fixed_input_packet<SS_TOUCH_PACKET>(packet, declared_size);
       case SS_PEN_MAGIC:
         return validate_fixed_input_packet<SS_PEN_PACKET>(packet, declared_size);
+      case SS_PEN_BARREL_ROLL_MAGIC:
+        return validate_fixed_input_packet<SS_PEN_BARREL_ROLL_PACKET>(packet, declared_size);
       case SS_CONTROLLER_ARRIVAL_MAGIC:
         return validate_fixed_input_packet<SS_CONTROLLER_ARRIVAL_PACKET>(packet, declared_size);
       case SS_CONTROLLER_TOUCH_MAGIC:
@@ -2018,12 +2060,14 @@ namespace input {
   }
 
   /**
-   * @brief Batch two pen messages.
+   * @brief Batch two pen messages of the same packet type.
+   * @tparam PenPacket Pointer type for a pen packet.
    * @param dest The original packet to batch into.
    * @param src A later packet to attempt to batch.
    * @return The status of the batching operation.
    */
-  batch_result_e batch(PSS_PEN_PACKET dest, PSS_PEN_PACKET src) {
+  template<typename PenPacket>
+  batch_result_e batch_pen(PenPacket dest, PenPacket src) {
     using enum batch_result_e;
     // Only batch hover or move events
     if (dest->eventType != LI_TOUCH_EVENT_MOVE && dest->eventType != LI_TOUCH_EVENT_HOVER) {
@@ -2048,6 +2092,26 @@ namespace input {
     // Take the latest state
     *dest = *src;
     return batched;
+  }
+
+  /**
+   * @brief Batch two pen messages.
+   * @param dest The original packet to batch into.
+   * @param src A later packet to attempt to batch.
+   * @return The status of the batching operation.
+   */
+  batch_result_e batch(PSS_PEN_PACKET dest, PSS_PEN_PACKET src) {
+    return batch_pen(dest, src);
+  }
+
+  /**
+   * @brief Batch two pen messages with barrel roll.
+   * @param dest The original packet to batch into.
+   * @param src A later packet to attempt to batch.
+   * @return The status of the batching operation.
+   */
+  batch_result_e batch(PSS_PEN_BARREL_ROLL_PACKET dest, PSS_PEN_BARREL_ROLL_PACKET src) {
+    return batch_pen(dest, src);
   }
 
   /**
@@ -2141,6 +2205,8 @@ namespace input {
         return batch((PSS_TOUCH_PACKET) dest, (PSS_TOUCH_PACKET) src);
       case SS_PEN_MAGIC:
         return batch((PSS_PEN_PACKET) dest, (PSS_PEN_PACKET) src);
+      case SS_PEN_BARREL_ROLL_MAGIC:
+        return batch((PSS_PEN_BARREL_ROLL_PACKET) dest, (PSS_PEN_BARREL_ROLL_PACKET) src);
       case SS_CONTROLLER_TOUCH_MAGIC:
         return batch((PSS_CONTROLLER_TOUCH_PACKET) dest, (PSS_CONTROLLER_TOUCH_PACKET) src);
       case SS_CONTROLLER_MOTION_MAGIC:
@@ -2263,6 +2329,9 @@ namespace input {
         break;
       case SS_PEN_MAGIC:
         passthrough(input, (PSS_PEN_PACKET) payload);
+        break;
+      case SS_PEN_BARREL_ROLL_MAGIC:
+        passthrough(input, (PSS_PEN_BARREL_ROLL_PACKET) payload);
         break;
       case SS_CONTROLLER_ARRIVAL_MAGIC:
         passthrough(input, (PSS_CONTROLLER_ARRIVAL_PACKET) payload);

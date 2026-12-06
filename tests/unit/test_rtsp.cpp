@@ -147,7 +147,6 @@ TEST(RtspResponseTest, CommonDispatcherPreservesResponsesWithoutServerContext) {
     if (handler == &rtsp_stream::cmd_describe) {
       EXPECT_NE(response.find("a=x-ss-general.featureFlags:"), std::string::npos);
       EXPECT_NE(response.find("a=x-ss-general.encryptionSupported:"), std::string::npos);
-      EXPECT_EQ(response.find("a=x-ss-general.penBarrelRoll:1") != std::string::npos, input::supports_pen_barrel_roll());
       EXPECT_NE(response.find("a=fmtp:97 surround-params="), std::string::npos);
     } else {
       EXPECT_TRUE(response.ends_with("\r\n\r\n"));

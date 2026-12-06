@@ -9,11 +9,18 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 
 // local includes
 #include "crypto.h"
 #include "thread_safe.h"
+
+#ifdef __linux__
+namespace usb_stream_tunnel {
+  class video_channel;
+}  // namespace usb_stream_tunnel
+#endif
 
 namespace rtsp_stream {
   /**
@@ -108,6 +115,9 @@ namespace rtsp_stream {
     std::string rtsp_url_scheme;  ///< URL scheme selected by the RTSP SETUP flow.
     uint32_t rtsp_iv_counter;  ///< Counter value mixed into encrypted RTSP IVs.
     std::string client_cert;  ///< PEM certificate for the paired Moonlight client.
+#ifdef __linux__
+    std::shared_ptr<usb_stream_tunnel::video_channel> direct_usb_video;  ///< Direct USB video channel claimed from the HTTPS launch/resume token.
+#endif
   };
 
   /**

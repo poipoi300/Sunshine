@@ -25,6 +25,12 @@
 // local includes
 #include "crypto.h"
 
+#if defined(SUNSHINE_TESTS) && defined(__linux__)
+namespace rtsp_stream {
+  struct launch_session_t;
+}  // namespace rtsp_stream
+#endif
+
 /**
  * @brief Contains all the functions and variables related to the nvhttp (GameStream) server.
  */
@@ -461,6 +467,22 @@ namespace nvhttp {
      * @brief Reload paired-client authorization state from the configured state file.
      */
     void reload_client_state();
+
+  #ifdef __linux__
+    /**
+     * @brief Run production direct USB video token binding against supplied HTTP headers.
+     *
+     * @param headers Request headers containing any `X-SS-USB-Direct-Video` values.
+     * @param session Launch session receiving the claimed video channel.
+     * @param tree XML property tree populated on authorization or token errors.
+     * @return `true` when no header is present, the feature is disabled, or the token was claimed.
+     */
+    bool bind_direct_usb_video(
+      const SimpleWeb::CaseInsensitiveMultimap &headers,
+      rtsp_stream::launch_session_t &session,
+      boost::property_tree::ptree &tree
+    );
+  #endif
   }  // namespace test_support
 #endif
 }  // namespace nvhttp

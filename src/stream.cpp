@@ -33,6 +33,9 @@
 #include "sync.h"
 #include "system_tray.h"
 #include "thread_safe.h"
+#ifdef __linux__
+  #include "usb_stream_tunnel.h"
+#endif
 #include "utility.h"
 
 constexpr int IDX_START_A = 0;  ///< Control-stream message index for the first stream-start packet.
@@ -526,6 +529,10 @@ namespace stream {
       safe::mail_raw_t::event_t<std::pair<int64_t, int64_t>> invalidate_ref_frames_events;  ///< Event carrying the reference-frame range to invalidate.
 
       std::unique_ptr<platf::deinit_t> qos;  ///< Lifetime guard for video-socket QoS configuration.
+#ifdef __linux__
+      std::shared_ptr<usb_stream_tunnel::video_channel> direct_usb;  ///< Optional direct USB video channel for VoidLink sessions.
+      std::atomic_bool direct_usb_waiting_idr {false};  ///< Drop non-IDR frames after USB queue overflow until an IDR arrives.
+#endif
     } video;  ///< Video worker thread state for the active stream.
 
     struct {
@@ -1640,6 +1647,20 @@ namespace stream {
       frame_network_latency_logger.first_point_now();
 
       auto *session = packet->channel_data;
+#ifdef __linux__
+      if (session->video.direct_usb) {
+        if (!session->video.direct_usb->active()) {
+          session::stop(*session);
+          continue;
+        }
+        if (session->video.direct_usb_waiting_idr.load(std::memory_order_acquire) && !packet->is_idr()) {
+          continue;
+        }
+        if (packet->is_idr()) {
+          session->video.direct_usb_waiting_idr.store(false, std::memory_order_release);
+        }
+      }
+#endif
       auto lowseq = session->video.lowseq;
 
       std::string_view payload {(char *) packet->data(), packet->data_size()};
@@ -1755,8 +1776,16 @@ namespace stream {
         size_t ratecontrol_frame_packets_sent = 0;
         size_t ratecontrol_group_packets_sent = 0;
 
+#ifdef __linux__
+        bool direct_usb_frame_failed = false;
+#endif
         auto blockIndex = 0;
         std::for_each(fec_blocks_begin, fec_blocks_end, [&](std::string_view &current_payload) {
+#ifdef __linux__
+          if (direct_usb_frame_failed) {
+            return;
+          }
+#endif
           auto payload_packets = (current_payload.size() + (blocksize - 1)) / blocksize;
 
           for (int x = 0; x < payload_packets; ++x) {
@@ -1810,7 +1839,12 @@ namespace stream {
           uint32_t timestamp = std::chrono::round<rtp_tick>(*packet->frame_timestamp - video_epoch).count();
 
           // set FEC info now that we know for sure what our percentage will be for this frame
-          for (auto x = 0; x < shards.size(); ++x) {
+          for (auto x = 0; x < shards.size()
+#ifdef __linux__
+                           && !direct_usb_frame_failed
+#endif
+               ;
+               ++x) {
             auto *inspect = (video_packet_raw_t *) shards.data(x);
 
             inspect->packet.fecInfo =
@@ -1868,23 +1902,48 @@ namespace stream {
               batch_info.block_count = current_batch_size;
 
               frame_send_batch_latency_logger.first_point_now();
-              // Use a batched send if it's supported on this platform
-              if (!platf::send_batch(batch_info)) {
-                // Batched send is not available, so send each packet individually
-                BOOST_LOG(verbose) << "Falling back to unbatched send"sv;
-                for (auto y = 0; y < current_batch_size; y++) {
-                  auto send_info = platf::send_info_t {
-                    shards.prefix(next_shard_to_send + y),
-                    shards.prefixsize,
-                    shards.data(next_shard_to_send + y),
-                    shards.blocksize,
-                    (uintptr_t) sock.native_handle(),
-                    peer_address,
-                    session->video.peer.port(),
-                    session->localAddress,
-                  };
+#ifdef __linux__
+              if (session->video.direct_usb) {
+                std::vector<char> batch;
+                batch.reserve(current_batch_size * (shards.blocksize + shards.prefixsize + 2));
+                bool batch_valid = true;
+                for (size_t y = next_shard_to_send; y <= static_cast<size_t>(x); ++y) {
+                  const auto prefix = shards.prefixsize ? std::string_view {shards.prefix(y), shards.prefixsize} : std::string_view {};
+                  if (!usb_stream_tunnel::append_video_datagram(batch, prefix, {shards.data(y), shards.blocksize})) {
+                    batch_valid = false;
+                    break;
+                  }
+                }
+                if (!batch_valid || !session->video.direct_usb->enqueue(std::move(batch))) {
+                  if (!session->video.direct_usb_waiting_idr.exchange(true, std::memory_order_acq_rel)) {
+                    session->video.idr_events->raise(true);
+                  }
+                  direct_usb_frame_failed = true;
+                  if (!session->video.direct_usb->active()) {
+                    session::stop(*session);
+                  }
+                }
+              } else
+#endif
+              {
+                // Use a batched send if it's supported on this platform
+                if (!platf::send_batch(batch_info)) {
+                  // Batched send is not available, so send each packet individually
+                  BOOST_LOG(verbose) << "Falling back to unbatched send"sv;
+                  for (auto y = 0; y < current_batch_size; y++) {
+                    auto send_info = platf::send_info_t {
+                      shards.prefix(next_shard_to_send + y),
+                      shards.prefixsize,
+                      shards.data(next_shard_to_send + y),
+                      shards.blocksize,
+                      (uintptr_t) sock.native_handle(),
+                      peer_address,
+                      session->video.peer.port(),
+                      session->localAddress,
+                    };
 
-                  platf::send(send_info);
+                    platf::send(send_info);
+                  }
                 }
               }
               frame_send_batch_latency_logger.second_point_now_and_log();
@@ -2217,14 +2276,23 @@ namespace stream {
     while_starting_do_nothing(session->state);
 
     auto ref = broadcast.ref();
-    auto error = recv_ping(session, ref, socket_e::video, session->video.ping_payload, session->video.peer, config::stream.ping_timeout);
-    if (error < 0) {
+#ifdef __linux__
+    if (!session->video.direct_usb) {
+#endif
+      auto error = recv_ping(session, ref, socket_e::video, session->video.ping_payload, session->video.peer, config::stream.ping_timeout);
+      if (error < 0) {
+        return;
+      }
+
+      // Enable local prioritization and QoS tagging on video traffic if requested by the client
+      auto address = session->video.peer.address();
+      session->video.qos = platf::enable_socket_qos(ref->video_sock.native_handle(), address, session->video.peer.port(), platf::qos_data_type_e::video, config::stream.dscp_tagging && session->config.videoQosType != 0);
+#ifdef __linux__
+    } else if (!session->video.direct_usb->wait_for_reader(config::stream.ping_timeout)) {
+      BOOST_LOG(warning) << "Direct USB video reader did not start"sv;
       return;
     }
-
-    // Enable local prioritization and QoS tagging on video traffic if requested by the client
-    auto address = session->video.peer.address();
-    session->video.qos = platf::enable_socket_qos(ref->video_sock.native_handle(), address, session->video.peer.port(), platf::qos_data_type_e::video, config::stream.dscp_tagging && session->config.videoQosType != 0);
+#endif
 
     BOOST_LOG(debug) << "Start capturing Video"sv;
     video::capture(session->mail, session->config.monitor, session);
@@ -2285,6 +2353,11 @@ namespace stream {
         return;
       }
 
+#ifdef __linux__
+      if (session.video.direct_usb) {
+        session.video.direct_usb->close();
+      }
+#endif
       session.shutdown_event->raise(true);
     }
 
@@ -2412,6 +2485,9 @@ namespace stream {
       session->video.invalidate_ref_frames_events = mail->event<std::pair<int64_t, int64_t>>(mail::invalidate_ref_frames);
       session->video.lowseq = 0;
       session->video.ping_payload = launch_session.av_ping_payload;
+#ifdef __linux__
+      session->video.direct_usb = launch_session.direct_usb_video;
+#endif
       if (config.encryptionFlagsEnabled & SS_ENC_VIDEO) {
         BOOST_LOG(info) << "Video encryption enabled"sv;
         session->video.cipher = crypto::cipher::gcm_t {

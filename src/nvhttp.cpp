@@ -36,6 +36,10 @@
 #include "platform/common.h"
 #include "process.h"
 #include "rtsp.h"
+#ifdef __linux__
+  #include "stream.h"
+  #include "usb_stream_tunnel.h"
+#endif
 #include "string_hash.h"
 #include "system_tray.h"
 #include "utility.h"
@@ -371,6 +375,64 @@ namespace nvhttp {
     }
     return is_client_enabled(certificate) ? nullptr : "Client certificate identity is not enabled";
   }
+
+#ifdef __linux__
+  /**
+   * @brief Generate a cryptographically random RFC 4122 version-4 UUID string for USB tunnel sessions and tokens.
+   *
+   * @return 36-character UUID string.
+   */
+  std::string make_usb_tunnel_uuid() {
+    uuid_util::uuid_t id {};
+    if (RAND_bytes(id.b8.data(), static_cast<int>(id.b8.size())) != 1) {
+      return uuid_util::uuid_t::generate().string();
+    }
+    id.b8[6] = static_cast<std::uint8_t>((id.b8[6] & 0x0f) | 0x40);
+    id.b8[8] = static_cast<std::uint8_t>((id.b8[8] & 0x3f) | 0x80);
+    return id.string();
+  }
+
+  /**
+   * @brief Bind a claimed direct USB video channel to a launch or resume session when requested.
+   *
+   * @param headers HTTPS request headers to inspect for `X-SS-USB-Direct-Video`.
+   * @param session Launch session receiving the claimed USB video channel.
+   * @param tree XML response property tree updated with error details on rejection.
+   * @return `true` when streaming may proceed; `false` when the request must be rejected.
+   */
+  bool bind_direct_usb_video(const args_t &headers, rtsp_stream::launch_session_t &session, pt::ptree &tree) {
+    if (!config::nvhttp.usb_wired_streaming_enabled) {
+      return true;
+    }
+    const auto [first, last] = headers.equal_range(std::string(usb_stream_tunnel::video_launch_header));
+    if (first == last) {
+      return true;
+    }
+
+    bool client_authorized = false;
+    if (!session.client_cert.empty()) {
+      if (auto certificate = crypto::x509(session.client_cert)) {
+        std::lock_guard lock {client_auth_mutex()};
+        client_authorized = verify_client_certificate(certificate.get()) == nullptr;
+      }
+    }
+    if (!client_authorized) {
+      tree.put("root.<xmlattr>.status_code", 403);
+      tree.put("root.<xmlattr>.status_message", "Direct USB video requires an enabled paired client");
+      return false;
+    }
+
+    if (std::next(first) == last) {
+      session.direct_usb_video = usb_stream_tunnel::claim_video(first->second);
+    }
+    if (!session.direct_usb_video) {
+      tree.put("root.<xmlattr>.status_code", 400);
+      tree.put("root.<xmlattr>.status_message", "Direct USB video token is invalid or expired");
+      return false;
+    }
+    return true;
+  }
+#endif
 
   /**
    * @brief Load state from its backing store.
@@ -1426,6 +1488,18 @@ namespace nvhttp {
     host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
     auto launch_session = make_launch_session(host_audio, args);
 
+#ifdef __linux__
+    if (!bind_direct_usb_video(request->header, *launch_session, tree)) {
+      tree.put("root.gamesession", 0);
+      return;
+    }
+    auto usb_video_guard = util::fail_guard([&launch_session]() {
+      if (launch_session->direct_usb_video) {
+        launch_session->direct_usb_video->close();
+      }
+    });
+#endif
+
     if (rtsp_stream::session_count() == 0) {
       // The display should be restored in case something fails as there are no other sessions.
       revert_display_configuration = true;
@@ -1482,6 +1556,9 @@ namespace nvhttp {
     );
     tree.put("root.gamesession", 1);
 
+#ifdef __linux__
+    usb_video_guard.disable();
+#endif
     rtsp_stream::launch_session_raise(launch_session);
 
     // Stream was started successfully, we will revert the config when the app or session terminates
@@ -1541,6 +1618,18 @@ namespace nvhttp {
     }
     const auto launch_session = make_launch_session(host_audio, args);
 
+#ifdef __linux__
+    if (!bind_direct_usb_video(request->header, *launch_session, tree)) {
+      tree.put("root.resume", 0);
+      return;
+    }
+    auto usb_video_guard = util::fail_guard([&launch_session]() {
+      if (launch_session->direct_usb_video) {
+        launch_session->direct_usb_video->close();
+      }
+    });
+#endif
+
     if (no_active_sessions) {
       // We want to prepare display only if there are no active sessions at
       // the moment. This should be done before probing encoders as it could
@@ -1583,6 +1672,9 @@ namespace nvhttp {
     );
     tree.put("root.resume", 1);
 
+#ifdef __linux__
+    usb_video_guard.disable();
+#endif
     rtsp_stream::launch_session_raise(launch_session);
   }
 
@@ -1779,8 +1871,9 @@ namespace nvhttp {
     };
     https_server.resource["^/cancel$"]["GET"] = cancel;
 
+    const auto bind_address = net::get_bind_address(address_family);
     https_server.config.reuse_address = true;
-    https_server.config.address = net::get_bind_address(address_family);
+    https_server.config.address = bind_address;
     https_server.config.port = port_https;
 
     http_server.default_resource["GET"] = not_found<SimpleWeb::HTTP>;
@@ -1790,7 +1883,7 @@ namespace nvhttp {
     };
 
     http_server.config.reuse_address = true;
-    http_server.config.address = net::get_bind_address(address_family);
+    http_server.config.address = bind_address;
     http_server.config.port = port_http;
 
     auto accept_and_run = [&](auto *web_server) {
@@ -1812,8 +1905,49 @@ namespace nvhttp {
     std::jthread ssl {accept_and_run, &https_server};
     std::jthread tcp {accept_and_run, &http_server};
 
+#ifdef __linux__
+    std::jthread usb_stream_tunnel_worker;
+    if (config::nvhttp.usb_wired_streaming_enabled) {
+      auto tunnel_address = bind_address;
+      if (tunnel_address.empty() || tunnel_address == "0.0.0.0") {
+        tunnel_address = "127.0.0.1";
+      } else if (tunnel_address == "::") {
+        tunnel_address = "::1";
+      }
+      auto mic_port = net::map_port(usb_stream_tunnel::mic_port_offset);
+      if (mic_port == usb_stream_tunnel::app_port) {
+        mic_port = net::map_port(usb_stream_tunnel::mic_port_offset + 1);
+      }
+      usb_stream_tunnel_worker = std::jthread {
+        usb_stream_tunnel::run,
+        http::unique_id,
+        config::nvhttp.sunshine_name,
+        tunnel_address,
+        usb_stream_tunnel::ports_t {
+          port_http,
+          port_https,
+          net::map_port(rtsp_stream::RTSP_SETUP_PORT),
+          net::map_port(stream::VIDEO_STREAM_PORT),
+          net::map_port(stream::CONTROL_PORT),
+          net::map_port(stream::AUDIO_STREAM_PORT),
+          mic_port,
+        },
+        make_usb_tunnel_uuid,
+        std::string {usb_stream_tunnel::default_mux_socket_path},
+      };
+      BOOST_LOG(info) << "VoidLink USB streaming enabled"sv;
+    }
+#endif
+
     // Wait for any event
     shutdown_event->view();
+
+#ifdef __linux__
+    if (usb_stream_tunnel_worker.joinable()) {
+      usb_stream_tunnel_worker.request_stop();
+      usb_stream_tunnel_worker.join();
+    }
+#endif
 
     https_server.stop();
     http_server.stop();
@@ -1970,6 +2104,16 @@ namespace nvhttp {
     void reload_client_state() {
       load_state();
     }
+
+  #ifdef __linux__
+    bool bind_direct_usb_video(
+      const SimpleWeb::CaseInsensitiveMultimap &headers,
+      rtsp_stream::launch_session_t &session,
+      boost::property_tree::ptree &tree
+    ) {
+      return nvhttp::bind_direct_usb_video(headers, session, tree);
+    }
+  #endif
   }  // namespace test_support
 #endif
 }  // namespace nvhttp

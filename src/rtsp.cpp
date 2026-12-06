@@ -1126,7 +1126,7 @@ namespace rtsp_stream {
           val = val.substr(0, val.size() - 1);
         }
 #ifdef __linux__
-        if (name == "x-ml-video.usbStreamVersion"sv && args.contains(name)) {
+        if (config::nvhttp.usb_wired_streaming_enabled && name == "x-ml-video.usbStreamVersion"sv && args.contains(name)) {
           respond(sock, session, &option, 400, "Duplicate transport version", req->sequenceNumber, {});
           return;
         }
@@ -1328,7 +1328,7 @@ namespace rtsp_stream {
 
 #ifdef __linux__
     const auto usb_video = args.find("x-ml-video.usbStreamVersion"sv);
-    if (session.direct_usb_video || usb_video != args.end()) {
+    if (config::nvhttp.usb_wired_streaming_enabled && (session.direct_usb_video || usb_video != args.end())) {
       constexpr int min_usb_packetsize = 1024;
       constexpr int max_usb_packetsize = 65000;
       const bool usb_packet_size_ok = config.packetsize >= min_usb_packetsize && config.packetsize <= max_usb_packetsize;
@@ -1336,8 +1336,7 @@ namespace rtsp_stream {
         BOOST_LOG(warning) << "Rejecting direct USB video: packet size "sv << config.packetsize
                            << " is outside ["sv << min_usb_packetsize << ", "sv << max_usb_packetsize << ']';
       }
-      // A second stream on the channel would interleave on its queue and reuse the launch key's video IVs.
-      if (!session.direct_usb_video || !session.direct_usb_video->active() || usb_video == args.end() || usb_video->second != "1"sv || !usb_packet_size_ok || session.direct_usb_video->streaming.exchange(true)) {
+      if (!session.direct_usb_video || !session.direct_usb_video->active() || usb_video == args.end() || usb_video->second != "1"sv || !usb_packet_size_ok) {
         respond(sock, session, &option, 461, "Direct USB Video Unavailable", req->sequenceNumber, {});
         return;
       }
@@ -1352,6 +1351,14 @@ namespace rtsp_stream {
       respond(sock, session, &option, 403, "Forbidden", req->sequenceNumber, {});
       return;
     }
+
+#ifdef __linux__
+    // A second stream on the channel would interleave on its queue and reuse the launch key's video IVs.
+    if (session.direct_usb_video && session.direct_usb_video->streaming.exchange(true)) {
+      respond(sock, session, &option, 461, "Direct USB Video Unavailable", req->sequenceNumber, {});
+      return;
+    }
+#endif
 
     auto stream_session = stream::session::alloc(config, session);
     rtsp_server->insert(stream_session);

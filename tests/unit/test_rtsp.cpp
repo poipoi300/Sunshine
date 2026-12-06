@@ -360,18 +360,79 @@ TEST(RtspAnnounceTest, ValidatesH263PlusDimensionsAfterApplyingResolutionCap) {
 }
 
 #ifdef __linux__
+namespace {
+  /**
+   * @brief Send one ANNOUNCE for a 1080p60 stream through `cmd_announce` and return the raw response.
+   *
+   * @param session Launch session the RTSP connection belongs to.
+   * @param extra_sdp SDP lines appended to the stream description.
+   * @param packet_size Requested `x-nv-video[0].packetSize`.
+   * @return Response text written to the client.
+   */
+  std::string announce(rtsp_stream::launch_session_t &session, const std::string &extra_sdp, int packet_size = 1392) {
+    using boost::asio::ip::tcp;
+
+    const auto sdp = std::format(
+      "a=x-nv-audio.surround.numChannels:2\r\n"
+      "a=x-nv-audio.surround.channelMask:3\r\n"
+      "a=x-nv-audio.surround.AudioQuality:0\r\n"
+      "a=x-nv-video[0].packetSize:{}\r\n"
+      "a=x-nv-video[0].clientViewportWd:1920\r\n"
+      "a=x-nv-video[0].clientViewportHt:1080\r\n"
+      "a=x-nv-video[0].maxFPS:60\r\n"
+      "a=x-nv-vqos[0].bw.maximumBitrateKbps:30000\r\n"
+      "a=x-nv-video[0].videoEncoderSlicesPerFrame:1\r\n"
+      "a=x-nv-video[0].maxNumReferenceFrames:1\r\n"
+      "a=x-nv-vqos[0].bitStreamFormat:0\r\n{}",
+      packet_size,
+      extra_sdp
+    );
+    auto message = std::format("ANNOUNCE rtsp://localhost RTSP/1.0\r\nCSeq: 42\r\nContent-Length: {}\r\n\r\n{}", sdp.size(), sdp);
+    rtsp_stream::msg_t request {new RTSP_MESSAGE {}};
+    if (parseRtspMessage(request.get(), message.data(), message.size()) != RTSP_ERROR_SUCCESS) {
+      return "unparsable request";
+    }
+
+    boost::asio::io_context io;
+    tcp::acceptor acceptor {io, {boost::asio::ip::address_v4::loopback(), 0}};
+    tcp::socket client {io};
+    client.connect(acceptor.local_endpoint());
+    auto server_socket = acceptor.accept();
+
+    rtsp_stream::cmd_announce(nullptr, server_socket, session, std::move(request));
+    server_socket.shutdown(tcp::socket::shutdown_send);
+
+    std::string response;
+    boost::system::error_code read_error;
+    boost::asio::read(client, boost::asio::dynamic_buffer(response), read_error);
+    return response;
+  }
+
+  /**
+   * @brief Set USB wired streaming and the LAN encryption policy until the returned guard is destroyed.
+   *
+   * @param usb_enabled Value for `usb_wired_streaming_enabled`.
+   * @param encryption_mode Value for `lan_encryption_mode`; loopback clients count as LAN.
+   * @return Guard restoring both settings.
+   */
+  auto usb_announce_config(bool usb_enabled, int encryption_mode) {
+    const auto old_usb_enabled = config::nvhttp.usb_wired_streaming_enabled;
+    const auto old_encryption_mode = config::stream.lan_encryption_mode;
+    config::nvhttp.usb_wired_streaming_enabled = usb_enabled;
+    config::stream.lan_encryption_mode = encryption_mode;
+    return util::fail_guard([old_usb_enabled, old_encryption_mode]() {
+      config::nvhttp.usb_wired_streaming_enabled = old_usb_enabled;
+      config::stream.lan_encryption_mode = old_encryption_mode;
+    });
+  }
+}  // namespace
+
 /**
  * @brief Validate direct USB video SDP attributes, channel state, and packet size in ANNOUNCE.
  */
 TEST(RtspAnnounceTest, ValidatesDirectUsbVideoNegotiation) {
-  using boost::asio::ip::tcp;
-
-  auto &lan_encryption = config::stream.lan_encryption_mode;
-  auto restore = util::fail_guard([old_encryption = lan_encryption]() {
-    config::stream.lan_encryption_mode = old_encryption;
-  });
   // Valid USB requests pass validation and stop at the mandatory encryption gate without starting a stream.
-  lan_encryption = config::ENCRYPTION_MODE_MANDATORY;
+  auto restore = usb_announce_config(true, config::ENCRYPTION_MODE_MANDATORY);
 
   /**
    * @brief One direct USB video ANNOUNCE validation scenario.
@@ -401,31 +462,6 @@ TEST(RtspAnnounceTest, ValidatesDirectUsbVideoNegotiation) {
     const auto &tc = cases[idx];
     SCOPED_TRACE(std::format("case {} (packetSize={}, expected={})", idx, tc.packet_size, tc.expected_status));
 
-    const auto sdp = std::format(
-      "a=x-nv-audio.surround.numChannels:2\r\n"
-      "a=x-nv-audio.surround.channelMask:3\r\n"
-      "a=x-nv-audio.surround.AudioQuality:0\r\n"
-      "a=x-nv-video[0].packetSize:{}\r\n"
-      "a=x-nv-video[0].clientViewportWd:1920\r\n"
-      "a=x-nv-video[0].clientViewportHt:1080\r\n"
-      "a=x-nv-video[0].maxFPS:60\r\n"
-      "a=x-nv-vqos[0].bw.maximumBitrateKbps:30000\r\n"
-      "a=x-nv-video[0].videoEncoderSlicesPerFrame:1\r\n"
-      "a=x-nv-video[0].maxNumReferenceFrames:1\r\n"
-      "a=x-nv-vqos[0].bitStreamFormat:0\r\n{}",
-      tc.packet_size,
-      tc.extra_sdp
-    );
-    auto message = std::format("ANNOUNCE rtsp://localhost RTSP/1.0\r\nCSeq: 42\r\nContent-Length: {}\r\n\r\n{}", sdp.size(), sdp);
-    rtsp_stream::msg_t request {new RTSP_MESSAGE {}};
-    ASSERT_EQ(parseRtspMessage(request.get(), message.data(), message.size()), RTSP_ERROR_SUCCESS);
-
-    boost::asio::io_context io;
-    tcp::acceptor acceptor {io, {boost::asio::ip::address_v4::loopback(), 0}};
-    tcp::socket client {io};
-    client.connect(acceptor.local_endpoint());
-    auto server_socket = acceptor.accept();
-
     rtsp_stream::launch_session_t session {};
     if (tc.has_channel) {
       session.direct_usb_video = std::make_shared<usb_stream_tunnel::video_channel>();
@@ -434,66 +470,46 @@ TEST(RtspAnnounceTest, ValidatesDirectUsbVideoNegotiation) {
       }
     }
 
-    rtsp_stream::cmd_announce(nullptr, server_socket, session, std::move(request));
-    server_socket.shutdown(tcp::socket::shutdown_send);
-
-    std::string response;
-    boost::system::error_code read_error;
-    boost::asio::read(client, boost::asio::dynamic_buffer(response), read_error);
-    ASSERT_EQ(read_error, boost::asio::error::eof);
+    const auto response = announce(session, tc.extra_sdp, tc.packet_size);
     EXPECT_TRUE(response.starts_with(std::format("RTSP/1.0 {} ", tc.expected_status))) << response;
   }
 }
 
 /**
- * @brief Verify that only the first ANNOUNCE may start a stream on a direct USB video channel.
+ * @brief Verify ANNOUNCE ignores USB transport attributes while USB wired streaming is disabled.
  */
-TEST(RtspAnnounceTest, AllowsOneStreamPerDirectUsbVideoChannel) {
-  using boost::asio::ip::tcp;
+TEST(RtspAnnounceTest, IgnoresUsbAttributesWhenUsbStreamingDisabled) {
+  auto restore = usb_announce_config(false, config::ENCRYPTION_MODE_MANDATORY);
 
-  auto &lan_encryption = config::stream.lan_encryption_mode;
-  auto restore = util::fail_guard([old_encryption = lan_encryption]() {
-    config::stream.lan_encryption_mode = old_encryption;
-  });
-  // A request that passes USB validation stops at the mandatory encryption gate without starting a stream.
-  lan_encryption = config::ENCRYPTION_MODE_MANDATORY;
+  for (const std::string extra_sdp : {"a=x-ml-video.usbStreamVersion:1 \r\n", "a=x-ml-video.usbStreamVersion:1 \r\na=x-ml-video.usbStreamVersion:1 \r\n"}) {
+    SCOPED_TRACE(extra_sdp);
+    rtsp_stream::launch_session_t session {};
+    // Like any other request, it reaches the encryption gate.
+    const auto response = announce(session, extra_sdp);
+    EXPECT_TRUE(response.starts_with("RTSP/1.0 403 ")) << response;
+  }
+}
 
+/**
+ * @brief Verify only an ANNOUNCE that passes every check reserves a direct USB video channel, and only once.
+ */
+TEST(RtspAnnounceTest, ReservesDirectUsbVideoChannelOnce) {
   rtsp_stream::launch_session_t session {};
   session.direct_usb_video = std::make_shared<usb_stream_tunnel::video_channel>();
 
-  const std::string sdp =
-    "a=x-nv-audio.surround.numChannels:2\r\n"
-    "a=x-nv-audio.surround.channelMask:3\r\n"
-    "a=x-nv-audio.surround.AudioQuality:0\r\n"
-    "a=x-nv-video[0].packetSize:1392\r\n"
-    "a=x-nv-video[0].clientViewportWd:1920\r\n"
-    "a=x-nv-video[0].clientViewportHt:1080\r\n"
-    "a=x-nv-video[0].maxFPS:60\r\n"
-    "a=x-nv-vqos[0].bw.maximumBitrateKbps:30000\r\n"
-    "a=x-nv-video[0].videoEncoderSlicesPerFrame:1\r\n"
-    "a=x-nv-video[0].maxNumReferenceFrames:1\r\n"
-    "a=x-nv-vqos[0].bitStreamFormat:0\r\n"
-    "a=x-ml-video.usbStreamVersion:1 \r\n";
-  for (const int expected_status : {403, 461}) {
-    SCOPED_TRACE(std::format("expected={}", expected_status));
-    auto message = std::format("ANNOUNCE rtsp://localhost RTSP/1.0\r\nCSeq: 42\r\nContent-Length: {}\r\n\r\n{}", sdp.size(), sdp);
-    rtsp_stream::msg_t request {new RTSP_MESSAGE {}};
-    ASSERT_EQ(parseRtspMessage(request.get(), message.data(), message.size()), RTSP_ERROR_SUCCESS);
-
-    boost::asio::io_context io;
-    tcp::acceptor acceptor {io, {boost::asio::ip::address_v4::loopback(), 0}};
-    tcp::socket client {io};
-    client.connect(acceptor.local_endpoint());
-    auto server_socket = acceptor.accept();
-
-    rtsp_stream::cmd_announce(nullptr, server_socket, session, std::move(request));
-    server_socket.shutdown(tcp::socket::shutdown_send);
-
-    std::string response;
-    boost::system::error_code read_error;
-    boost::asio::read(client, boost::asio::dynamic_buffer(response), read_error);
-    ASSERT_EQ(read_error, boost::asio::error::eof);
-    EXPECT_TRUE(response.starts_with(std::format("RTSP/1.0 {} ", expected_status))) << response;
+  {
+    // Refused at the encryption gate: the channel stays free for a corrected request.
+    auto restore = usb_announce_config(true, config::ENCRYPTION_MODE_MANDATORY);
+    const auto response = announce(session, "a=x-ml-video.usbStreamVersion:1 \r\n");
+    EXPECT_TRUE(response.starts_with("RTSP/1.0 403 ")) << response;
+    EXPECT_FALSE(session.direct_usb_video->streaming.load());
+  }
+  {
+    // A stream already holds the channel, so another ANNOUNCE is refused before any stream starts.
+    auto restore = usb_announce_config(true, config::ENCRYPTION_MODE_NEVER);
+    session.direct_usb_video->streaming = true;
+    const auto response = announce(session, "a=x-ml-video.usbStreamVersion:1 \r\n");
+    EXPECT_TRUE(response.starts_with("RTSP/1.0 461 ")) << response;
   }
 }
 

@@ -5,6 +5,7 @@ import {
   TriangleAlert,
 } from '@lucide/vue'
 import Checkbox from "../../Checkbox.vue";
+import PlatformLayout from "../../PlatformLayout.vue";
 
 const props = defineProps({
   platform: String,
@@ -181,6 +182,18 @@ const effectivePort = computed(() => Number(config.value?.port ?? defaultMoonlig
               v-model="config.dscp_tagging"
               default="true"
     ></Checkbox>
+
+    <PlatformLayout :platform="platform">
+      <template #linux>
+        <!-- USB Wired Streaming -->
+        <Checkbox class="mb-3"
+                  id="usb_wired_streaming_enabled"
+                  locale-prefix="config"
+                  v-model="config.usb_wired_streaming_enabled"
+                  default="false"
+        ></Checkbox>
+      </template>
+    </PlatformLayout>
 
   </div>
 </template>

@@ -236,6 +236,26 @@ TEST_F(ConfigPersistenceTest, ParsesDscpTaggingOption) {
 }
 
 /**
+ * @brief Verify the USB wired streaming option defaults off and parses enabled/disabled values.
+ */
+TEST_F(ConfigPersistenceTest, ParsesUsbWiredStreamingEnabledOption) {
+  const auto original_enabled = config::nvhttp.usb_wired_streaming_enabled;
+  const auto restore_enabled = util::fail_guard([original_enabled]() {
+    config::nvhttp.usb_wired_streaming_enabled = original_enabled;
+  });
+  EXPECT_FALSE(original_enabled);
+  const auto apps_file = config_file().parent_path() / "sunshine_test_config_apps.json";
+  ASSERT_EQ(file_handler::write_file(apps_file.string().c_str(), "{}"), 0);
+  config::stream.file_apps = apps_file.string();
+
+  config::apply_config_for_test("usb_wired_streaming_enabled = enabled\n");
+  EXPECT_TRUE(config::nvhttp.usb_wired_streaming_enabled);
+
+  config::apply_config_for_test("usb_wired_streaming_enabled = disabled\n");
+  EXPECT_FALSE(config::nvhttp.usb_wired_streaming_enabled);
+}
+
+/**
  * @brief Verify mixed-case boolean values update configuration correctly.
  */
 TEST_F(ConfigPersistenceTest, ParsesBooleanOptionsCaseInsensitively) {

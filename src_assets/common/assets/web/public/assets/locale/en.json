@@ -451,6 +451,8 @@
     "touchpad_as_ds4_desc": "If disabled, touchpad presence will not be taken into account during gamepad type selection.",
     "upnp": "UPnP",
     "upnp_desc": "Automatically configure port forwarding for streaming over the Internet",
+    "usb_wired_streaming_enabled": "USB Wired Streaming",
+    "usb_wired_streaming_enabled_desc": "Allow VoidLink iOS/iPadOS clients to discover, pair, and stream over a USB cable via usbmuxd. Restart Sunshine after changing this option.",
     "vaapi_blbrc": "Block level based bitrate control (BLBRC)",
     "vaapi_blbrc_desc": "Enable block level rate control, which assigns different bitrate block by block. Can be combined with CBR/VBR-type rate control methods on supported encoders.",
     "vaapi_quality": "VA-API Quality",

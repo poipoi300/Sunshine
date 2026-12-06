@@ -32,6 +32,9 @@ extern "C" {
 #include "rtsp.h"
 #include "stream.h"
 #include "sync.h"
+#ifdef __linux__
+  #include "usb_stream_tunnel.h"
+#endif
 #include "video.h"
 
 namespace asio = boost::asio;
@@ -564,6 +567,11 @@ namespace rtsp_stream {
     void session_raise(std::shared_ptr<launch_session_t> launch_session) {
       // If a launch event is still pending, don't overwrite it.
       if (launch_event.view(0s)) {
+#ifdef __linux__
+        if (launch_session && launch_session->direct_usb_video) {
+          launch_session->direct_usb_video->close();
+        }
+#endif
         return;
       }
 
@@ -576,6 +584,11 @@ namespace rtsp_stream {
         if (!ec) {
           auto discarded = launch_event.pop(0s);
           if (discarded) {
+#ifdef __linux__
+            if (discarded->direct_usb_video) {
+              discarded->direct_usb_video->close();
+            }
+#endif
             BOOST_LOG(debug) << "Event timeout: "sv << discarded->unique_id;
           }
         }
@@ -1031,6 +1044,32 @@ namespace rtsp_stream {
   }
 
   /**
+   * @brief Send an RTSP 200 OK response to ANNOUNCE, attaching direct USB video headers when active.
+   *
+   * @param sock Socket used to write the RTSP response.
+   * @param session Launch session whose negotiated transport headers apply.
+   * @param seqn RTSP CSeq value to echo.
+   */
+  void respond_announce_ok(tcp::socket &sock, launch_session_t &session, int seqn) {
+    OPTION_ITEM option {};
+    option.option = const_cast<char *>("CSeq");
+
+    auto seqn_str = std::to_string(seqn);
+    option.content = const_cast<char *>(seqn_str.c_str());
+
+#ifdef __linux__
+    OPTION_ITEM usb_video_option {};
+    if (session.direct_usb_video) {
+      usb_video_option.option = const_cast<char *>("X-SS-USB-Video-Version");
+      usb_video_option.content = const_cast<char *>("1");
+      option.next = &usb_video_option;
+    }
+#endif
+
+    respond(sock, session, &option, 200, "OK", seqn, {});
+  }
+
+  /**
    * @brief Handle RTSP ANNOUNCE requests from the client.
    *
    * @param rtsp_server RTSP server instance handling the request.
@@ -1083,9 +1122,15 @@ namespace rtsp_stream {
         auto name = line.substr(2, pos - 2);
         auto val = line.substr(pos + 1);
 
-        if (val[val.size() - 1] == ' ') {
+        if (!val.empty() && val.back() == ' ') {
           val = val.substr(0, val.size() - 1);
         }
+#ifdef __linux__
+        if (config::nvhttp.usb_wired_streaming_enabled && name == "x-ml-video.usbStreamVersion"sv && args.contains(name)) {
+          respond(sock, session, &option, 400, "Duplicate transport version", req->sequenceNumber, {});
+          return;
+        }
+#endif
         args.try_emplace(name, val);
       }
     }
@@ -1281,6 +1326,23 @@ namespace rtsp_stream {
       return;
     }
 
+#ifdef __linux__
+    const auto usb_video = args.find("x-ml-video.usbStreamVersion"sv);
+    if (config::nvhttp.usb_wired_streaming_enabled && (session.direct_usb_video || usb_video != args.end())) {
+      constexpr int min_usb_packetsize = 1024;
+      constexpr int max_usb_packetsize = 65000;
+      const bool usb_packet_size_ok = config.packetsize >= min_usb_packetsize && config.packetsize <= max_usb_packetsize;
+      if (!usb_packet_size_ok) {
+        BOOST_LOG(warning) << "Rejecting direct USB video: packet size "sv << config.packetsize
+                           << " is outside ["sv << min_usb_packetsize << ", "sv << max_usb_packetsize << ']';
+      }
+      if (!session.direct_usb_video || !session.direct_usb_video->active() || usb_video == args.end() || usb_video->second != "1"sv || !usb_packet_size_ok) {
+        respond(sock, session, &option, 461, "Direct USB Video Unavailable", req->sequenceNumber, {});
+        return;
+      }
+    }
+#endif
+
     // Check that any required encryption is enabled
     auto encryption_mode = net::encryption_mode_for_address(sock.remote_endpoint().address());
     if (encryption_mode == config::ENCRYPTION_MODE_MANDATORY && (config.encryptionFlagsEnabled & (SS_ENC_VIDEO | SS_ENC_AUDIO)) != (SS_ENC_VIDEO | SS_ENC_AUDIO)) {
@@ -1290,18 +1352,31 @@ namespace rtsp_stream {
       return;
     }
 
+#ifdef __linux__
+    // A second stream on the channel would interleave on its queue and reuse the launch key's video IVs.
+    if (session.direct_usb_video && session.direct_usb_video->streaming.exchange(true)) {
+      respond(sock, session, &option, 461, "Direct USB Video Unavailable", req->sequenceNumber, {});
+      return;
+    }
+#endif
+
     auto stream_session = stream::session::alloc(config, session);
     rtsp_server->insert(stream_session);
 
     if (stream::session::start(*stream_session, sock.remote_endpoint().address().to_string())) {
       BOOST_LOG(error) << "Failed to start a streaming session"sv;
 
+#ifdef __linux__
+      if (session.direct_usb_video) {
+        session.direct_usb_video->close();
+      }
+#endif
       rtsp_server->remove(stream_session);
       respond(sock, session, &option, 500, "Internal Server Error", req->sequenceNumber, {});
       return;
     }
 
-    respond(sock, session, &option, 200, "OK", req->sequenceNumber, {});
+    respond_announce_ok(sock, session, req->sequenceNumber);
   }
 
   /**

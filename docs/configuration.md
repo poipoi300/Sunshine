@@ -1969,6 +1969,32 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     </tr>
 </table>
 
+### usb_wired_streaming_enabled
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Enable the VoidLink USB wired streaming tunnel on Linux over `usbmuxd` (`/var/run/usbmuxd`), allowing
+            paired iOS and iPadOS devices running VoidLink to discover, pair, and stream over a USB cable without
+            Wi-Fi.
+            @note{Requires `usbmuxd` running on the host and a Sunshine restart after changing this option.}
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            disabled
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            usb_wired_streaming_enabled = enabled
+            @endcode</td>
+    </tr>
+</table>
+
 ## Config Files
 
 ### file_apps

@@ -17,6 +17,7 @@
   #include <deque>
   #include <filesystem>
   #include <format>
+  #include <future>
   #include <memory>
   #include <mutex>
   #include <optional>
@@ -894,6 +895,93 @@ namespace {
     const auto n = control->read_some(asio::buffer(&byte, 1), ec);
     EXPECT_EQ(n, 0U);
     EXPECT_TRUE(ec);
+  }
+
+  /**
+   * @brief Verify OPEN for the unused microphone slot relays nothing and leaves the control connection serving.
+   */
+  TEST(UsbStreamTunnelTest, IgnoresOpenForMicrophoneService) {
+    FakeUsbmuxd mux {42, 0};
+    const auto host_id = uuid_util::uuid_t::generate().string();
+    const auto ports = make_test_ports(31500, 31504);
+    std::jthread tunnel_worker {
+      usb_stream_tunnel::run,
+      host_id,
+      "MicHost",
+      "127.0.0.1",
+      ports,
+      []() {
+        return uuid_util::uuid_t::generate().string();
+      },
+      mux.socket_path(),
+    };
+    auto stop_all = util::fail_guard([&]() {
+      tunnel_worker.request_stop();
+      mux.stop();
+    });
+
+    auto control = mux.wait_for_ipad_connection();
+    ASSERT_TRUE(control);
+    nlohmann::json offer;
+    ASSERT_TRUE(read_tunnel_json(*control, offer));
+    EXPECT_NE(offer.at("ports").at(6).get<std::uint16_t>(), 0U);
+
+    const std::string opens = "OPEN 5 6\nOPEN 7 7\n";
+    asio::write(*control, asio::buffer(opens));
+
+    // The first channel the host opens is the video one: the microphone request was skipped.
+    auto channel = mux.wait_for_ipad_connection();
+    ASSERT_TRUE(channel);
+    nlohmann::json header;
+    ASSERT_TRUE(read_tunnel_json(*channel, header));
+    EXPECT_EQ(header.at("type"), "video");
+    EXPECT_EQ(header.at("id"), 7U);
+    EXPECT_FALSE(mux.wait_for_ipad_connection(300ms));
+  }
+
+  /**
+   * @brief Verify a stop request interrupts a usbmuxd connect stuck on a full accept backlog.
+   */
+  TEST(UsbStreamTunnelTest, StopInterruptsStalledMuxConnect) {
+    const auto socket_dir = fs::temp_directory_path() / ("s-usb-" + uuid_util::uuid_t::generate().string().substr(0, 8));
+    fs::create_directories(socket_dir);
+    const auto socket_path = (socket_dir / "mux").string();
+    asio::io_context io;
+    mux_protocol::acceptor stalled {io};
+    stalled.open(mux_protocol {});
+    stalled.bind(mux_protocol::endpoint {socket_path});
+    stalled.listen(0);
+    // Never accepted, so it fills the backlog and the next connect cannot complete.
+    mux_socket filler {io};
+    filler.connect(mux_protocol::endpoint {socket_path});
+
+    std::promise<void> finished;
+    auto done = finished.get_future();
+    std::jthread tunnel_worker {[&](std::stop_token stop) {
+      usb_stream_tunnel::run(
+        stop,
+        uuid_util::uuid_t::generate().string(),
+        "StalledMuxHost",
+        "127.0.0.1",
+        make_test_ports(31600, 31604),
+        []() {
+          return uuid_util::uuid_t::generate().string();
+        },
+        socket_path
+      );
+      finished.set_value();
+    }};
+    // Declared after the worker so it runs first: closing the listener frees a connect that is still blocked.
+    auto cleanup = util::fail_guard([&]() {
+      boost::system::error_code ec;
+      stalled.close(ec);
+      std::error_code fs_ec;
+      fs::remove_all(socket_dir, fs_ec);
+    });
+
+    std::this_thread::sleep_for(200ms);
+    tunnel_worker.request_stop();
+    EXPECT_EQ(done.wait_for(1s), std::future_status::ready);
   }
 }  // namespace
 

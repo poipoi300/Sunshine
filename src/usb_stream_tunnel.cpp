@@ -47,6 +47,7 @@ namespace usb_stream_tunnel {
     constexpr std::size_t max_datagram = 65507;
     constexpr std::size_t max_channels = 32;
     constexpr std::size_t max_devices = 8;
+    constexpr unsigned mic_service = 6;
     constexpr unsigned direct_video_service = 7;
     constexpr std::size_t max_video_queue = 8 * 1024 * 1024;
     constexpr std::size_t mux_header_size = 16;
@@ -165,14 +166,53 @@ namespace usb_stream_tunnel {
     }
 
     /**
+     * @brief Connect a socket without blocking past a stop request or the management transfer timeout.
+     * @details A blocking connect to a listener with a full accept backlog never returns,
+     *          and a detach that joins the worker would block with it.
+     * @tparam Socket Boost.Asio stream socket type.
+     * @param io Asio I/O context owning `socket`, with no other pending work.
+     * @param socket Socket to connect.
+     * @param endpoint Endpoint to connect to.
+     * @param stop Stop token that aborts the connect.
+     */
+    template<typename Socket>
+    void connect_socket(asio::io_context &io, Socket &socket, const typename Socket::endpoint_type &endpoint, std::stop_token stop) {
+      std::optional<error_code> result;
+      socket.async_connect(endpoint, [&result](error_code error) {
+        result = error;
+      });
+      {
+        std::stop_callback abort {stop, [&io, &socket]() {
+                                    asio::post(io, [&socket]() {
+                                      error_code ignored;
+                                      socket.close(ignored);
+                                    });
+                                  }};
+        io.run_for(management_transfer_timeout);
+      }
+      if (!result) {
+        error_code ignored;
+        socket.close(ignored);
+      }
+      // Run the aborted handler and any queued close now, while `socket` cannot have moved.
+      io.restart();
+      io.run();
+      io.restart();
+      if (!result || *result) {
+        throw std::runtime_error("Connect failed or timed out");
+      }
+    }
+
+    /**
      * @brief Open a non-blocking Unix domain socket connection to Linux `usbmuxd`.
      * @param io Asio I/O context owning the socket.
      * @param socket_path Path to the `usbmuxd` Unix domain socket.
+     * @param stop Stop token that aborts the connect.
      * @return Connected non-blocking stream socket.
      */
-    mux_socket open_mux(asio::io_context &io, const std::string &socket_path) {
+    mux_socket open_mux(asio::io_context &io, const std::string &socket_path, std::stop_token stop) {
       mux_socket socket {io};
-      socket.connect(mux_protocol::endpoint {socket_path});
+      connect_socket(io, socket, mux_protocol::endpoint {socket_path}, stop);
       socket.non_blocking(true);
       return socket;
     }
@@ -236,7 +276,7 @@ namespace usb_stream_tunnel {
      * @return Connected socket switched to raw stream mode after `Result == 0`.
      */
     mux_socket connect_device(asio::io_context &io, const std::string &socket_path, unsigned device, std::stop_token stop) {
-      auto socket = open_mux(io, socket_path);
+      auto socket = open_mux(io, socket_path, stop);
       const auto port = htons(app_port);
       const auto reply = mux_request(
         socket,
@@ -540,7 +580,7 @@ namespace usb_stream_tunnel {
       const nlohmann::json header {{"type", "channel"}, {"session", session}, {"id", channel}};
       if (service < 3) {
         tcp::socket endpoint {io};
-        endpoint.connect({local, ports[service]});
+        connect_socket(io, endpoint, {local, ports[service]}, stop);
         endpoint.set_option(tcp::no_delay(true));
         auto usb = connect_device(io, mux_socket_path, device, stop);
         send_header(usb, header, stop);
@@ -674,6 +714,11 @@ namespace usb_stream_tunnel {
             const auto service_result = std::from_chars(id_result.ptr + 1, end, service);
             if (service_result.ec != std::errc {} || service_result.ptr != end || service > direct_video_service) {
               return;
+            }
+            if (service == mic_service) {
+              // Sunshine has no microphone stream, so this would relay to whatever owns that port.
+              BOOST_LOG(debug) << "Ignoring OPEN " << id << " for the unused microphone service on USB device " << device;
+              continue;
             }
             if (channels.size() >= max_channels || channels.contains(id)) {
               BOOST_LOG(debug) << "Ignoring OPEN " << id << " service " << service << " on USB device " << device
@@ -856,7 +901,7 @@ namespace usb_stream_tunnel {
 
       try {
         asio::io_context io;
-        auto listen_socket = open_mux(io, mux_socket_path);
+        auto listen_socket = open_mux(io, mux_socket_path, stop);
         const auto listen_reply = mux_request(listen_socket, "Listen", {}, stop);
         const auto *result = plist_value(listen_reply, "Number");
         if (!result || result->get_value<int>(-1) != 0) {

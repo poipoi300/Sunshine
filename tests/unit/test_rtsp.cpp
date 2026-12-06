@@ -26,7 +26,9 @@ extern "C" {
 // local includes
 #include <src/audio.h>
 #include <src/config.h>
+#include <src/input.h>
 #include <src/platform/common.h>
+#include <src/platform/virtualhid_input.h>
 #include <src/rtsp.h>
 #include <src/video.h>
 
@@ -145,7 +147,7 @@ TEST(RtspResponseTest, CommonDispatcherPreservesResponsesWithoutServerContext) {
     if (handler == &rtsp_stream::cmd_describe) {
       EXPECT_NE(response.find("a=x-ss-general.featureFlags:"), std::string::npos);
       EXPECT_NE(response.find("a=x-ss-general.encryptionSupported:"), std::string::npos);
-      EXPECT_EQ(response.find("a=x-ss-general.penBarrelRoll:1") != std::string::npos, platf::supports_pen_barrel_roll());
+      EXPECT_EQ(response.find("a=x-ss-general.penBarrelRoll:1") != std::string::npos, input::supports_pen_barrel_roll());
       EXPECT_NE(response.find("a=fmtp:97 surround-params="), std::string::npos);
     } else {
       EXPECT_TRUE(response.ends_with("\r\n\r\n"));
@@ -185,14 +187,31 @@ namespace {
  */
 TEST(RtspDescribeTest, AdvertisesPenBarrelRollOnlyWithNativePenInput) {
   const auto original_input = config::input;
+  const auto advertised = [] {
+    return describe_response().find("a=x-ss-general.penBarrelRoll:1") != std::string::npos;
+  };
+
+  // Serve clients from a fake runtime, which reports pen tablets with twist like Linux uinput.
+  auto platform_input = platf::input();
+  ASSERT_TRUE(platform_input);
+  platf::virtualhid::get_input_context(platform_input) = platf::virtualhid::input_context_t {lvh::BackendKind::fake};
+  input::testing::set_platform_input(std::move(platform_input));
+
+  config::input.mouse = true;
+  config::input.native_pen_touch = true;
+  EXPECT_TRUE(advertised());
 
   config::input.native_pen_touch = false;
-  EXPECT_FALSE(platf::supports_pen_barrel_roll());
-  EXPECT_EQ(describe_response().find("a=x-ss-general.penBarrelRoll"), std::string::npos);
+  EXPECT_FALSE(advertised());
 
   config::input.native_pen_touch = true;
-  const auto advertised = describe_response().find("a=x-ss-general.penBarrelRoll:1") != std::string::npos;
-  EXPECT_EQ(advertised, platf::supports_pen_barrel_roll());
+  config::input.mouse = false;
+  EXPECT_FALSE(advertised());
+
+  // Without platform input there is no pen device to forward roll to.
+  config::input.mouse = true;
+  input::testing::set_platform_input({});
+  EXPECT_FALSE(advertised());
 
   config::input = original_input;
 }

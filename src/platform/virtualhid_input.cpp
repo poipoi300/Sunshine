@@ -631,7 +631,8 @@ namespace platf::virtualhid {
   }
 
   bool supports_pen_barrel_roll(const lvh::BackendCapabilities &capabilities) {
-    return config::input.native_pen_touch && capabilities.supports_pen_tablet && capabilities.supports_pen_twist;
+    // Pen packets share the absolute pointer path, which drops them while mouse input is disabled.
+    return config::input.mouse && config::input.native_pen_touch && capabilities.supports_pen_tablet && capabilities.supports_pen_twist;
   }
 
   std::vector<supported_gamepad_t> static_supported_gamepads() {
@@ -1133,11 +1134,12 @@ namespace platf::virtualhid {
 
 namespace platf {
 
-  bool supports_pen_barrel_roll() {
-    if (!config::input.native_pen_touch) {
+  bool supports_pen_barrel_roll(input_t &input) {
+    if (!input) {
       return false;
     }
-    const auto runtime = virtualhid::create_runtime();
+    // Ask the runtime that creates client pen tablets, not a fresh probe that could disagree with it.
+    const auto &runtime = virtualhid::get_input_context(input).runtime;
     return runtime && virtualhid::supports_pen_barrel_roll(runtime->capabilities());
   }
 

@@ -897,7 +897,7 @@ namespace rtsp_stream {
     ss << "a=x-ss-general.featureFlags:" << (uint32_t) platf::get_capabilities() << std::endl;
 
     // Pen barrel roll is negotiated separately so clients never send its packet to older hosts
-    if (platf::supports_pen_barrel_roll()) {
+    if (input::supports_pen_barrel_roll()) {
       ss << "a=x-ss-general.penBarrelRoll:1" << std::endl;
     }
 

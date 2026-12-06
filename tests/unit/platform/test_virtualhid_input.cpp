@@ -1071,13 +1071,19 @@ TEST_F(VirtualHidDeviceTest, AdvertisesPenBarrelRollOnlyWithNativePenTwist) {
   capabilities.supports_pen_tablet = true;
   capabilities.supports_pen_twist = true;
 
+  config::input.mouse = true;
   config::input.native_pen_touch = true;
   EXPECT_TRUE(platf::virtualhid::supports_pen_barrel_roll(capabilities));
 
   config::input.native_pen_touch = false;
   EXPECT_FALSE(platf::virtualhid::supports_pen_barrel_roll(capabilities));
 
+  // Pen packets take the absolute pointer path, which drops them while mouse input is off.
   config::input.native_pen_touch = true;
+  config::input.mouse = false;
+  EXPECT_FALSE(platf::virtualhid::supports_pen_barrel_roll(capabilities));
+
+  config::input.mouse = true;
   capabilities.supports_pen_twist = false;
   EXPECT_FALSE(platf::virtualhid::supports_pen_barrel_roll(capabilities));
 

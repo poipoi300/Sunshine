@@ -1369,9 +1369,10 @@ namespace platf {
    * @brief Report whether pen barrel roll can reach the host pen device.
    *
    * Advertised to clients as x-ss-general.penBarrelRoll, separately from the feature flags.
+   * @param input Platform input whose runtime creates the client pen tablets.
    * @return True when SS_PEN_BARREL_ROLL_PACKET roll values are forwarded.
    */
-  bool supports_pen_barrel_roll();
+  bool supports_pen_barrel_roll(input_t &input);
 
   constexpr auto SERVICE_NAME = "Sunshine";  ///< mDNS service instance name advertised for GameStream discovery.
   constexpr auto SERVICE_TYPE = "_nvstream._tcp";  ///< mDNS service type advertised for GameStream discovery.

@@ -608,10 +608,12 @@ namespace input {
   }
 
   /**
-   * @brief Prints a pen packet.
+   * @brief Prints the fields both pen packet types share.
+   * @tparam PenPacket Pointer type for a pen packet.
    * @param packet The pen packet.
    */
-  void print(PSS_PEN_PACKET packet) {
+  template<typename PenPacket>
+  void print_pen(PenPacket packet) {
     BOOST_LOG(debug)
       << "--begin pen packet--"sv << std::endl
       << "eventType ["sv << util::hex(packet->eventType).to_string_view() << ']' << std::endl
@@ -628,12 +630,19 @@ namespace input {
   }
 
   /**
+   * @brief Prints a pen packet.
+   * @param packet The pen packet.
+   */
+  void print(PSS_PEN_PACKET packet) {
+    print_pen(packet);
+  }
+
+  /**
    * @brief Prints a pen packet with barrel roll.
    * @param packet The pen barrel roll packet.
    */
   void print(PSS_PEN_BARREL_ROLL_PACKET packet) {
-    // The barrel roll packet starts with the SS_PEN_PACKET fields
-    print((PSS_PEN_PACKET) packet);
+    print_pen(packet);
     BOOST_LOG(debug) << "barrelRoll ["sv << (uint32_t) util::endian::little(packet->barrelRoll) << ']';
   }
 
@@ -1592,7 +1601,7 @@ namespace input {
       from_clamped_netfloat(packet->pressureOrDistance, 0.0f, 1.0f),
       pointer_data->contact_area.first,
       pointer_data->contact_area.second,
-      barrel_roll == LI_ROT_UNKNOWN ? barrel_roll : static_cast<std::uint16_t>(barrel_roll % 360),
+      barrel_roll,
     };
 
     platf::pen_update(input->client_context.get(), pointer_data->touch_port, pen);
@@ -2553,6 +2562,10 @@ namespace input {
     return std::ranges::none_of(gamepads, [](const auto &gamepad) {
       return gamepad.is_enabled && gamepad.name != "auto";
     });
+  }
+
+  bool supports_pen_barrel_roll() {
+    return platf::supports_pen_barrel_roll(platf_input);
   }
 
   void refresh_virtual_input() {

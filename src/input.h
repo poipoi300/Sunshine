@@ -68,6 +68,13 @@ namespace input {
   bool probe_gamepads();
 
   /**
+   * @brief Report whether client pen barrel roll reaches the host's pen devices.
+   *
+   * @return True when the platform input serving clients forwards barrel roll.
+   */
+  bool supports_pen_barrel_roll();
+
+  /**
    * @brief Recreate shared libvirtualhid keyboard and mouse devices after a license-state change.
    *
    * The work is serialized with streamed input so both backends can switch

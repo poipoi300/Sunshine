@@ -70,12 +70,12 @@ CPMDeclarePackage(libdisplaydevice
 )
 
 # libvirtualhid
-# renovate: datasource=git-refs depName=LizardByte/libvirtualhid
+# renovate: datasource=git-refs depName=poipoi300/libvirtualhid
 # ref=master
-set(LIBVIRTUALHID_COMMIT bef56cead609cb5d181c85cf20f4f521f70061f2)
+set(LIBVIRTUALHID_COMMIT f73b85488d00545032a57111a668605791b9459a)
 CPMDeclarePackage(libvirtualhid
         NAME libvirtualhid
-        GIT_REPOSITORY https://github.com/LizardByte/libvirtualhid.git
+        GIT_REPOSITORY https://github.com/poipoi300/libvirtualhid.git
         GIT_TAG ${LIBVIRTUALHID_COMMIT}
         # Windows compiles a source file from this submodule.
         GIT_SUBMODULES third-party/lizardbyte-common
@@ -83,12 +83,12 @@ CPMDeclarePackage(libvirtualhid
 )
 
 # moonlight-common-c
-# renovate: datasource=git-refs depName=moonlight-stream/moonlight-common-c
+# renovate: datasource=git-refs depName=poipoi300/moonlight-common-c-local
 # ref=master
-set(MOONLIGHT_COMMON_C_COMMIT b4ee1cea3d19e13c0b37c26585e6b1ee174effcb)
+set(MOONLIGHT_COMMON_C_COMMIT aad9b6b4fb05eb02a3d04eb26d469dcd4400f23a)
 CPMDeclarePackage(moonlight-common-c
         NAME moonlight-common-c
-        GIT_REPOSITORY https://github.com/moonlight-stream/moonlight-common-c.git
+        GIT_REPOSITORY https://github.com/poipoi300/moonlight-common-c-local.git
         GIT_TAG ${MOONLIGHT_COMMON_C_COMMIT}
         GIT_SUBMODULES enet nanors
         DOWNLOAD_ONLY YES

@@ -26,6 +26,9 @@ extern "C" {
 // local includes
 #include <src/audio.h>
 #include <src/config.h>
+#include <src/input.h>
+#include <src/platform/common.h>
+#include <src/platform/virtualhid_input.h>
 #include <src/rtsp.h>
 #include <src/video.h>
 
@@ -149,6 +152,67 @@ TEST(RtspResponseTest, CommonDispatcherPreservesResponsesWithoutServerContext) {
       EXPECT_TRUE(response.ends_with("\r\n\r\n"));
     }
   }
+}
+
+namespace {
+  /**
+   * @brief Run DESCRIBE against a loopback socket.
+   * @return Full RTSP response text.
+   */
+  std::string describe_response() {
+    using boost::asio::ip::tcp;
+
+    boost::asio::io_context io;
+    tcp::acceptor acceptor {io, {boost::asio::ip::address_v4::loopback(), 0}};
+    tcp::socket client {io};
+    client.connect(acceptor.local_endpoint());
+    auto server_socket = acceptor.accept();
+
+    rtsp_stream::launch_session_t session {};
+    rtsp_stream::msg_t request {new RTSP_MESSAGE {}};
+    rtsp_stream::cmd_describe(nullptr, server_socket, session, std::move(request));
+    server_socket.shutdown(tcp::socket::shutdown_send);
+
+    std::string response;
+    boost::system::error_code read_error;
+    boost::asio::read(client, boost::asio::dynamic_buffer(response), read_error);
+    EXPECT_EQ(read_error, boost::asio::error::eof);
+    return response;
+  }
+}  // namespace
+
+/**
+ * @brief Pen barrel roll is advertised only when native pen input can forward it.
+ */
+TEST(RtspDescribeTest, AdvertisesPenBarrelRollOnlyWithNativePenInput) {
+  const auto original_input = config::input;
+  const auto advertised = [] {
+    return describe_response().find("a=x-ss-general.penBarrelRoll:1") != std::string::npos;
+  };
+
+  // Serve clients from a fake runtime, which reports pen tablets with twist like Linux uinput.
+  auto platform_input = platf::input();
+  ASSERT_TRUE(platform_input);
+  platf::virtualhid::get_input_context(platform_input) = platf::virtualhid::input_context_t {lvh::BackendKind::fake};
+  input::testing::set_platform_input(std::move(platform_input));
+
+  config::input.mouse = true;
+  config::input.native_pen_touch = true;
+  EXPECT_TRUE(advertised());
+
+  config::input.native_pen_touch = false;
+  EXPECT_FALSE(advertised());
+
+  config::input.native_pen_touch = true;
+  config::input.mouse = false;
+  EXPECT_FALSE(advertised());
+
+  // Without platform input there is no pen device to forward roll to.
+  config::input.mouse = true;
+  input::testing::set_platform_input({});
+  EXPECT_FALSE(advertised());
+
+  config::input = original_input;
 }
 
 /**

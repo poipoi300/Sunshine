@@ -295,6 +295,8 @@ namespace config {
     std::string file_state;  ///< Path to the persisted Sunshine state file.
 
     std::string external_ip;  ///< External address advertised to clients when configured.
+
+    bool usb_wired_streaming_enabled;  ///< Enable the VoidLink USB wired streaming tunnel over usbmuxd (Linux).
   };
 
   /**

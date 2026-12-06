@@ -104,6 +104,18 @@ namespace usb_stream_tunnel {
    */
   std::shared_ptr<video_channel> claim_video(std::string_view token);
 
+#ifdef SUNSHINE_TESTS
+  namespace test_support {
+    /**
+     * @brief Publish `channel` under `token` as an `OPEN <id> 7` worker does, with a chosen expiry.
+     * @param token Launch token.
+     * @param channel Channel the token claims.
+     * @param expires Time after which the token cannot be claimed.
+     */
+    void offer_video(std::string token, std::shared_ptr<video_channel> channel, std::chrono::steady_clock::time_point expires);
+  }  // namespace test_support
+#endif
+
   /**
    * @brief Append one 2-byte big-endian length-prefixed video datagram to a batch buffer.
    * @param batch Destination byte vector receiving the framed datagram.

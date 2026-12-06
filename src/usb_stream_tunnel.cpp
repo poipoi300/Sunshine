@@ -47,6 +47,7 @@ namespace usb_stream_tunnel {
     constexpr std::size_t max_datagram = 65507;
     constexpr std::size_t max_channels = 32;
     constexpr std::size_t max_devices = 8;
+    constexpr unsigned legacy_video_service = 3;
     constexpr unsigned mic_service = 6;
     constexpr unsigned direct_video_service = 7;
     constexpr std::size_t max_video_queue = 8 * 1024 * 1024;
@@ -58,9 +59,18 @@ namespace usb_stream_tunnel {
     constexpr auto management_transfer_timeout = 3s;
     constexpr auto video_transfer_stall_timeout = 120s;
     constexpr auto device_retry_interval = 2s;
+    constexpr auto video_offer_lifetime = 120s;
+
+    /**
+     * @brief Direct-video channel published under a launch token until claimed or expired.
+     */
+    struct video_offer_t {
+      std::weak_ptr<video_channel> channel;  ///< Channel the token claims.
+      std::chrono::steady_clock::time_point expires;  ///< After this the token cannot be claimed.
+    };
 
     std::mutex video_offers_mutex;
-    std::unordered_map<std::string, std::weak_ptr<video_channel>> video_offers;
+    std::unordered_map<std::string, video_offer_t> video_offers;
 
     /**
      * @brief Check whether an Asio error code indicates a non-blocking retryable condition.
@@ -504,15 +514,15 @@ namespace usb_stream_tunnel {
       asio::io_context io;
       auto usb = connect_device(io, mux_socket_path, device, stop);
       auto channel = std::make_shared<video_channel>();
+      const auto expires = std::chrono::steady_clock::now() + video_offer_lifetime;
       {
         std::lock_guard lock {video_offers_mutex};
-        if (!video_offers.emplace(token, channel).second) {
+        if (!video_offers.emplace(token, video_offer_t {channel, expires}).second) {
           return;
         }
       }
       try {
         send_header(usb, {{"type", "video"}, {"session", session}, {"id", id}, {"token", token}}, stop);
-        const auto expires = std::chrono::steady_clock::now() + 120s;
         // The client signals once its common-c receive thread is ready.
         while (!stop.stop_requested() && channel->active() && std::chrono::steady_clock::now() < expires) {
           char start {};
@@ -550,7 +560,7 @@ namespace usb_stream_tunnel {
       }
       channel->close();
       std::lock_guard lock {video_offers_mutex};
-      if (const auto it = video_offers.find(token); it != video_offers.end() && it->second.lock() == channel) {
+      if (const auto it = video_offers.find(token); it != video_offers.end() && it->second.channel.lock() == channel) {
         video_offers.erase(it);
       }
     }
@@ -715,9 +725,10 @@ namespace usb_stream_tunnel {
             if (service_result.ec != std::errc {} || service_result.ptr != end || service > direct_video_service) {
               return;
             }
-            if (service == mic_service) {
-              // Sunshine has no microphone stream, so this would relay to whatever owns that port.
-              BOOST_LOG(debug) << "Ignoring OPEN " << id << " for the unused microphone service on USB device " << device;
+            if (service == legacy_video_service || service == mic_service) {
+              // VoidLink never binds the legacy video slot and Sunshine has no microphone stream,
+              // so relaying either would reach whatever local process owns that port.
+              BOOST_LOG(debug) << "Ignoring OPEN " << id << " for unused service " << service << " on USB device " << device;
               continue;
             }
             if (channels.size() >= max_channels || channels.contains(id)) {
@@ -817,14 +828,24 @@ namespace usb_stream_tunnel {
     if (entry == video_offers.end()) {
       return {};
     }
-    auto channel = entry->second.lock();
+    auto channel = entry->second.channel.lock();
+    const bool expired = std::chrono::steady_clock::now() >= entry->second.expires;
     video_offers.erase(entry);
-    if (!channel || !channel->active()) {
+    if (expired || !channel || !channel->active()) {
       return {};
     }
     channel->claimed.store(true);
     return channel;
   }
+
+#ifdef SUNSHINE_TESTS
+  namespace test_support {
+    void offer_video(std::string token, std::shared_ptr<video_channel> channel, std::chrono::steady_clock::time_point expires) {
+      std::lock_guard lock {video_offers_mutex};
+      video_offers.insert_or_assign(std::move(token), video_offer_t {std::move(channel), expires});
+    }
+  }  // namespace test_support
+#endif
 
   bool append_video_datagram(std::vector<char> &batch, std::string_view prefix, std::string_view payload) {
     if (payload.empty() || payload.size() > max_datagram || prefix.size() > max_datagram - payload.size()) {

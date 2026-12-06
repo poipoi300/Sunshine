@@ -44,6 +44,10 @@
   #include <src/utility.h>
   #include <src/uuid.h>
 
+namespace nvhttp {
+  std::string_view loggable_header_value(std::string_view name, std::string_view value);
+}  // namespace nvhttp
+
 namespace {
   namespace asio = boost::asio;
   namespace fs = std::filesystem;
@@ -898,9 +902,9 @@ namespace {
   }
 
   /**
-   * @brief Verify OPEN for the unused microphone slot relays nothing and leaves the control connection serving.
+   * @brief Verify OPEN for the unused legacy video and microphone slots relays nothing and leaves the control connection serving.
    */
-  TEST(UsbStreamTunnelTest, IgnoresOpenForMicrophoneService) {
+  TEST(UsbStreamTunnelTest, IgnoresOpenForUnusedServices) {
     FakeUsbmuxd mux {42, 0};
     const auto host_id = uuid_util::uuid_t::generate().string();
     const auto ports = make_test_ports(31500, 31504);
@@ -926,10 +930,10 @@ namespace {
     ASSERT_TRUE(read_tunnel_json(*control, offer));
     EXPECT_NE(offer.at("ports").at(6).get<std::uint16_t>(), 0U);
 
-    const std::string opens = "OPEN 5 6\nOPEN 7 7\n";
+    const std::string opens = "OPEN 4 3\nOPEN 5 6\nOPEN 7 7\n";
     asio::write(*control, asio::buffer(opens));
 
-    // The first channel the host opens is the video one: the microphone request was skipped.
+    // The first channel the host opens is the video one: the other two requests were skipped.
     auto channel = mux.wait_for_ipad_connection();
     ASSERT_TRUE(channel);
     nlohmann::json header;
@@ -937,6 +941,31 @@ namespace {
     EXPECT_EQ(header.at("type"), "video");
     EXPECT_EQ(header.at("id"), 7U);
     EXPECT_FALSE(mux.wait_for_ipad_connection(300ms));
+  }
+
+  /**
+   * @brief Verify a launch token past its deadline cannot be claimed even while its channel is still open.
+   */
+  TEST(UsbStreamTunnelTest, ExpiredVideoTokenIsNotClaimable) {
+    auto channel = std::make_shared<usb_stream_tunnel::video_channel>();
+    const auto expired = uuid_util::uuid_t::generate().string();
+    const auto live = uuid_util::uuid_t::generate().string();
+    usb_stream_tunnel::test_support::offer_video(expired, channel, std::chrono::steady_clock::now() - 1ms);
+    usb_stream_tunnel::test_support::offer_video(live, channel, std::chrono::steady_clock::now() + 1min);
+
+    EXPECT_EQ(usb_stream_tunnel::claim_video(expired), nullptr);
+    EXPECT_TRUE(channel->active());
+    EXPECT_EQ(usb_stream_tunnel::claim_video(live), channel);
+  }
+
+  /**
+   * @brief Verify request logging never prints a USB launch token, whatever the header's case.
+   */
+  TEST(UsbStreamTunnelTest, RedactsLaunchTokenInRequestLogs) {
+    const std::string token = "00000000-0000-4000-8000-000000000000";
+    EXPECT_EQ(nvhttp::loggable_header_value(usb_stream_tunnel::video_launch_header, token), "<redacted>");
+    EXPECT_EQ(nvhttp::loggable_header_value("x-ss-usb-direct-video", token), "<redacted>");
+    EXPECT_EQ(nvhttp::loggable_header_value("Host", "example"), "example");
   }
 
   /**

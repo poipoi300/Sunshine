@@ -17,6 +17,7 @@
 #include <utility>
 
 // lib includes
+#include <boost/algorithm/string/predicate.hpp>
 #include <boost/asio/ssl/context.hpp>
 #include <boost/asio/ssl/context_base.hpp>
 #include <boost/property_tree/json_parser.hpp>
@@ -1001,6 +1002,22 @@ namespace nvhttp {
   };
 
   /**
+   * @brief Return a request header value as it may appear in the log.
+   *
+   * @param name Header name.
+   * @param value Header value.
+   * @return `value`, or a placeholder for the USB launch token, which is a credential until claimed.
+   */
+  std::string_view loggable_header_value([[maybe_unused]] std::string_view name, std::string_view value) {
+#ifdef __linux__
+    if (boost::iequals(name, usb_stream_tunnel::video_launch_header)) {
+      return "<redacted>"sv;
+    }
+#endif
+    return value;
+  }
+
+  /**
    * @brief Write req details to the log.
    *
    * @param request HTTP request data from the client.
@@ -1013,7 +1030,7 @@ namespace nvhttp {
     BOOST_LOG(debug) << "DESTINATION :: "sv << request->path;
 
     for (auto &[name, val] : request->header) {
-      BOOST_LOG(debug) << name << " -- " << val;
+      BOOST_LOG(debug) << name << " -- " << loggable_header_value(name, val);
     }
 
     BOOST_LOG(debug) << " [--] "sv;

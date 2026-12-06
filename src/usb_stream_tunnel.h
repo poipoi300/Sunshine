@@ -85,6 +85,7 @@ namespace usb_stream_tunnel {
     void close();
 
     std::atomic_bool claimed {false};  ///< Set once an authenticated HTTPS launch/resume claims this channel.
+    std::atomic_bool streaming {false};  ///< Set once an RTSP ANNOUNCE starts the one stream allowed to write to this channel.
 
   private:
     mutable std::mutex mutex_;  ///< Serializes access to queue state and lifecycle flags.

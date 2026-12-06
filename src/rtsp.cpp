@@ -1118,10 +1118,6 @@ namespace rtsp_stream {
         client = line.substr(2);
       } else if (type == "a=") {
         auto pos = line.find(':');
-        if (pos == std::string_view::npos || pos < 3) {
-          respond(sock, session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
-          return;
-        }
 
         auto name = line.substr(2, pos - 2);
         auto val = line.substr(pos + 1);
@@ -1340,7 +1336,8 @@ namespace rtsp_stream {
         BOOST_LOG(warning) << "Rejecting direct USB video: packet size "sv << config.packetsize
                            << " is outside ["sv << min_usb_packetsize << ", "sv << max_usb_packetsize << ']';
       }
-      if (!session.direct_usb_video || !session.direct_usb_video->active() || usb_video == args.end() || usb_video->second != "1"sv || !usb_packet_size_ok) {
+      // A second stream on the channel would interleave on its queue and reuse the launch key's video IVs.
+      if (!session.direct_usb_video || !session.direct_usb_video->active() || usb_video == args.end() || usb_video->second != "1"sv || !usb_packet_size_ok || session.direct_usb_video->streaming.exchange(true)) {
         respond(sock, session, &option, 461, "Direct USB Video Unavailable", req->sequenceNumber, {});
         return;
       }
@@ -1362,6 +1359,11 @@ namespace rtsp_stream {
     if (stream::session::start(*stream_session, sock.remote_endpoint().address().to_string())) {
       BOOST_LOG(error) << "Failed to start a streaming session"sv;
 
+#ifdef __linux__
+      if (session.direct_usb_video) {
+        session.direct_usb_video->close();
+      }
+#endif
       rtsp_server->remove(stream_session);
       respond(sock, session, &option, 500, "Internal Server Error", req->sequenceNumber, {});
       return;

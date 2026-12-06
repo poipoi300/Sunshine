@@ -381,11 +381,12 @@ namespace nvhttp {
    * @brief Generate a cryptographically random RFC 4122 version-4 UUID string for USB tunnel sessions and tokens.
    *
    * @return 36-character UUID string.
+   * @throws std::runtime_error when OpenSSL cannot supply random bytes; the caller issues no offer or token.
    */
   std::string make_usb_tunnel_uuid() {
     uuid_util::uuid_t id {};
     if (RAND_bytes(id.b8.data(), static_cast<int>(id.b8.size())) != 1) {
-      return uuid_util::uuid_t::generate().string();
+      throw std::runtime_error("No cryptographic randomness for a USB tunnel identifier");
     }
     id.b8[6] = static_cast<std::uint8_t>((id.b8[6] & 0x0f) | 0x40);
     id.b8[8] = static_cast<std::uint8_t>((id.b8[8] & 0x3f) | 0x80);

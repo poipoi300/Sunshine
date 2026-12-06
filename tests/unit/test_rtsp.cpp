@@ -30,6 +30,9 @@ extern "C" {
 #include <src/platform/common.h>
 #include <src/platform/virtualhid_input.h>
 #include <src/rtsp.h>
+#ifdef __linux__
+  #include <src/usb_stream_tunnel.h>
+#endif
 #include <src/video.h>
 
 /**
@@ -111,6 +114,14 @@ namespace rtsp_stream {
    * @param req Request to handle.
    */
   void cmd_play(rtsp_server_t *, boost::asio::ip::tcp::socket &sock, launch_session_t &session, msg_t &&req);
+
+  /**
+   * @brief Send an RTSP 200 OK ANNOUNCE response with negotiated transport headers.
+   * @param sock Connected client socket.
+   * @param session Launch session.
+   * @param seqn RTSP sequence number.
+   */
+  void respond_announce_ok(boost::asio::ip::tcp::socket &sock, launch_session_t &session, int seqn);
 }  // namespace rtsp_stream
 
 /**
@@ -347,3 +358,134 @@ TEST(RtspAnnounceTest, ValidatesH263PlusDimensionsAfterApplyingResolutionCap) {
     EXPECT_TRUE(response.starts_with(std::format("RTSP/1.0 {} ", test_case.status))) << response;
   }
 }
+
+#ifdef __linux__
+/**
+ * @brief Validate direct USB video SDP attributes, channel state, and packet size in ANNOUNCE.
+ */
+TEST(RtspAnnounceTest, ValidatesDirectUsbVideoNegotiation) {
+  using boost::asio::ip::tcp;
+
+  auto &lan_encryption = config::stream.lan_encryption_mode;
+  auto restore = util::fail_guard([old_encryption = lan_encryption]() {
+    config::stream.lan_encryption_mode = old_encryption;
+  });
+  // Valid USB requests pass validation and stop at the mandatory encryption gate without starting a stream.
+  lan_encryption = config::ENCRYPTION_MODE_MANDATORY;
+
+  /**
+   * @brief One direct USB video ANNOUNCE validation scenario.
+   */
+  struct usb_announce_case_t {
+    bool has_channel;  ///< Whether the launch session holds a direct USB video channel.
+    bool close_channel;  ///< Whether the direct USB video channel has been closed before ANNOUNCE.
+    std::string extra_sdp;  ///< Additional SDP lines for `x-ml-video.usbStreamVersion`.
+    int packet_size;  ///< Requested `x-nv-video[0].packetSize`.
+    int expected_status;  ///< Expected RTSP response status code.
+  };
+
+  const std::array cases {
+    usb_announce_case_t {true, false, "a=x-ml-video.usbStreamVersion:1 \r\n", 1392, 403},
+    usb_announce_case_t {true, false, "", 1392, 461},
+    usb_announce_case_t {false, false, "a=x-ml-video.usbStreamVersion:1 \r\n", 1392, 461},
+    usb_announce_case_t {true, false, "a=x-ml-video.usbStreamVersion:2 \r\n", 1392, 461},
+    usb_announce_case_t {true, true, "a=x-ml-video.usbStreamVersion:1 \r\n", 1392, 461},
+    usb_announce_case_t {true, false, "a=x-ml-video.usbStreamVersion:1 \r\na=x-ml-video.usbStreamVersion:1 \r\n", 1392, 400},
+    usb_announce_case_t {true, false, "a=x-ml-video.usbStreamVersion:1 \r\n", 512, 461},
+    usb_announce_case_t {true, false, "a=x-ml-video.usbStreamVersion:1 \r\n", 65200, 461},
+  };
+
+  for (std::size_t idx = 0; idx < cases.size(); ++idx) {
+    const auto &tc = cases[idx];
+    SCOPED_TRACE(std::format("case {} (packetSize={}, expected={})", idx, tc.packet_size, tc.expected_status));
+
+    const auto sdp = std::format(
+      "a=x-nv-audio.surround.numChannels:2\r\n"
+      "a=x-nv-audio.surround.channelMask:3\r\n"
+      "a=x-nv-audio.surround.AudioQuality:0\r\n"
+      "a=x-nv-video[0].packetSize:{}\r\n"
+      "a=x-nv-video[0].clientViewportWd:1920\r\n"
+      "a=x-nv-video[0].clientViewportHt:1080\r\n"
+      "a=x-nv-video[0].maxFPS:60\r\n"
+      "a=x-nv-vqos[0].bw.maximumBitrateKbps:30000\r\n"
+      "a=x-nv-video[0].videoEncoderSlicesPerFrame:1\r\n"
+      "a=x-nv-video[0].maxNumReferenceFrames:1\r\n"
+      "a=x-nv-vqos[0].bitStreamFormat:0\r\n{}",
+      tc.packet_size,
+      tc.extra_sdp
+    );
+    auto message = std::format("ANNOUNCE rtsp://localhost RTSP/1.0\r\nCSeq: 42\r\nContent-Length: {}\r\n\r\n{}", sdp.size(), sdp);
+    rtsp_stream::msg_t request {new RTSP_MESSAGE {}};
+    ASSERT_EQ(parseRtspMessage(request.get(), message.data(), message.size()), RTSP_ERROR_SUCCESS);
+
+    boost::asio::io_context io;
+    tcp::acceptor acceptor {io, {boost::asio::ip::address_v4::loopback(), 0}};
+    tcp::socket client {io};
+    client.connect(acceptor.local_endpoint());
+    auto server_socket = acceptor.accept();
+
+    rtsp_stream::launch_session_t session {};
+    if (tc.has_channel) {
+      session.direct_usb_video = std::make_shared<usb_stream_tunnel::video_channel>();
+      if (tc.close_channel) {
+        session.direct_usb_video->close();
+      }
+    }
+
+    rtsp_stream::cmd_announce(nullptr, server_socket, session, std::move(request));
+    server_socket.shutdown(tcp::socket::shutdown_send);
+
+    std::string response;
+    boost::system::error_code read_error;
+    boost::asio::read(client, boost::asio::dynamic_buffer(response), read_error);
+    ASSERT_EQ(read_error, boost::asio::error::eof);
+    EXPECT_TRUE(response.starts_with(std::format("RTSP/1.0 {} ", tc.expected_status))) << response;
+  }
+}
+
+/**
+ * @brief Verify that ANNOUNCE 200 OK includes `X-SS-USB-Video-Version: 1` if and only if direct USB video is active.
+ */
+TEST(RtspAnnounceTest, AttachesUsbVideoVersionHeaderOnlyWhenDirectUsbActive) {
+  using boost::asio::ip::tcp;
+
+  for (const bool direct_usb : {true, false}) {
+    SCOPED_TRACE(direct_usb ? "direct_usb=true" : "direct_usb=false");
+    boost::asio::io_context io;
+    tcp::acceptor acceptor {io, {boost::asio::ip::address_v4::loopback(), 0}};
+    tcp::socket client {io};
+    client.connect(acceptor.local_endpoint());
+    auto server_socket = acceptor.accept();
+
+    rtsp_stream::launch_session_t session {};
+    if (direct_usb) {
+      session.direct_usb_video = std::make_shared<usb_stream_tunnel::video_channel>();
+    }
+    const int seqn = direct_usb ? 7 : 8;
+    rtsp_stream::respond_announce_ok(server_socket, session, seqn);
+    server_socket.shutdown(tcp::socket::shutdown_send);
+
+    std::string response;
+    boost::system::error_code read_error;
+    boost::asio::read(client, boost::asio::dynamic_buffer(response), read_error);
+    ASSERT_EQ(read_error, boost::asio::error::eof);
+
+    RTSP_MESSAGE parsed {};
+    ASSERT_EQ(parseRtspMessage(&parsed, response.data(), static_cast<int>(response.size())), RTSP_ERROR_SUCCESS);
+    auto cleanup = util::fail_guard([&parsed]() {
+      freeMessage(&parsed);
+    });
+
+    EXPECT_EQ(parsed.type, TYPE_RESPONSE);
+    EXPECT_EQ(parsed.message.response.statusCode, 200);
+    EXPECT_EQ(parsed.sequenceNumber, seqn);
+    const char *version = getOptionContent(parsed.options, const_cast<char *>("X-SS-USB-Video-Version"));
+    if (direct_usb) {
+      ASSERT_NE(version, nullptr);
+      EXPECT_STREQ(version, "1");
+    } else {
+      EXPECT_EQ(version, nullptr);
+    }
+  }
+}
+#endif

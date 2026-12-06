@@ -110,6 +110,9 @@ if(LINUX)
     find_package(LIBCAP REQUIRED)
     include_directories(SYSTEM ${LIBCAP_INCLUDE_DIRS})
     list(APPEND PLATFORM_LIBRARIES ${LIBCAP_LIBRARIES})
+    list(APPEND PLATFORM_TARGET_FILES
+            "${CMAKE_SOURCE_DIR}/src/usb_stream_tunnel.cpp"
+            "${CMAKE_SOURCE_DIR}/src/usb_stream_tunnel.h")
 endif()
 
 # evdev

@@ -397,6 +397,8 @@ namespace proc {
     // Perform cleanup actions now if needed
     if (_process && lifecycle.owns_lock()) {
       BOOST_LOG(info) << "App exited with code ["sv << exit_code() << ']';
+      // Report the terminate before releasing the state lock, so a launch whose own query found no app still sees it.
+      _terminating = true;
       state.unlock();
       terminate_locked();
     }
@@ -410,6 +412,15 @@ namespace proc {
   }
 
   void proc_t::terminate_locked() {
+    {
+      std::lock_guard state {_state_mutex.mutex};
+      _terminating = true;
+    }
+    // Clear the in-progress report however this terminate ends, or every later launch would be refused.
+    auto finished = util::fail_guard([this]() {
+      std::lock_guard state {_state_mutex.mutex};
+      _terminating = false;
+    });
     input::terminate_gamepads();
     std::error_code ec;
     boost::process::v1::child process;
@@ -480,6 +491,11 @@ namespace proc {
 
     std::lock_guard state {_state_mutex.mutex};
     _app_id = -1;
+  }
+
+  bool proc_t::terminating() const {
+    std::lock_guard state {_state_mutex.mutex};
+    return _terminating;
   }
 
   std::vector<ctx_t> proc_t::get_apps_snapshot() const {

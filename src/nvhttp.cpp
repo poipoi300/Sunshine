@@ -490,6 +490,18 @@ namespace nvhttp {
   }
 
   /**
+   * @brief Refuse a launch or resume while the app's terminate is in progress.
+   *
+   * @param tree Response tree to populate.
+   * @param result Response field that reports the launch or resume result.
+   */
+  void refuse_while_terminating(pt::ptree &tree, const char *result) {
+    tree.put("root.<xmlattr>.status_code", 503);
+    tree.put("root.<xmlattr>.status_message", "The running app is stopping; try again shortly");
+    tree.put(result, 0);
+  }
+
+  /**
    * @brief Refuse a launch or resume whose session cannot be raised.
    * @details GameStream hosts keep a single pending launch, and an RTSP connection takes whichever launch is pending,
    * so while another launch waits for its client's RTSP handshake, answering success would hand this client that
@@ -1656,6 +1668,13 @@ namespace nvhttp {
       return;
     }
 
+    // The closing app's terminate reverts the display configuration when it finishes, so a launch now would stream on
+    // a reverted display.
+    if (proc::proc.terminating()) {
+      refuse_while_terminating(tree, "root.gamesession");
+      return;
+    }
+
     // Refuse before this request changes the shared audio mode, claims its USB channel, configures the display or
     // starts the app. Only this server's single thread raises launches (see start()), so none can become pending after
     // this check. A pending launch of this client, or of a client that lost access, is replaced instead.
@@ -1791,6 +1810,13 @@ namespace nvhttp {
       tree.put("root.<xmlattr>.status_code", 503);
       tree.put("root.<xmlattr>.status_message", "No running app to resume");
 
+      return;
+    }
+
+    // The app is still reported while a terminate waits for it to exit, and that terminate reverts the display
+    // configuration a resume would set up.
+    if (proc::proc.terminating()) {
+      refuse_while_terminating(tree, "root.resume");
       return;
     }
 

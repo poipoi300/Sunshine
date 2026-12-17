@@ -171,6 +171,38 @@ namespace {
 
 #ifdef __linux__
     /**
+     * @brief Write an executable shell script into the scratch directory.
+     *
+     * @param name File name of the script.
+     * @param body Shell commands run by the script, in the scratch directory.
+     * @return Absolute path of the script, usable as a command line.
+     */
+    std::string script(const std::string &name, const std::string &body) const {
+      const auto path = scratch / name;
+      std::ofstream {path} << "#!/bin/sh\ncd '" << scratch.string() << "' || exit 1\n"
+                           << body << '\n';
+      fs::permissions(path, fs::perms::owner_all);
+      return path.string();
+    }
+
+    /**
+     * @brief Wait, for at most ten seconds, until a file in the scratch directory exists.
+     *
+     * @param name File name in the scratch directory.
+     * @return `true` when the file appeared in time.
+     */
+    bool wait_for_file(const std::string &name) const {
+      const auto deadline = std::chrono::steady_clock::now() + 10s;
+      while (!fs::exists(scratch / name)) {
+        if (std::chrono::steady_clock::now() > deadline) {
+          return false;
+        }
+        std::this_thread::sleep_for(10ms);
+      }
+      return true;
+    }
+
+    /**
      * @brief Launch an app whose prep command waits, and run an action while it waits.
      *
      * @param name Base name for the client's certificate files.
@@ -511,6 +543,90 @@ namespace {
   }
 
 #ifdef __linux__
+  /**
+   * @brief A launch is refused while the closing app's undo commands run, before it configures the display.
+   *
+   * The finishing terminate reverts the display configuration, so a launch let through during the undo commands would
+   * stream on a reverted display.
+   */
+  TEST_F(LaunchIdentityTest, LaunchRefusedWhileAppUndoes) {
+    std::vector<proc::ctx_t> original_apps;
+    original_apps.swap(proc::proc.get_apps());
+    const auto restore = util::fail_guard([&original_apps]() {
+      proc::proc.terminate();
+      original_apps.swap(proc::proc.get_apps());
+    });
+    proc::ctx_t app {};
+    app.id = "7";
+    app.name = "Undoing";
+    app.working_dir = scratch.string();
+    app.prep_cmds.emplace_back(script("do.sh", "exit 0"), script("undo.sh", "touch undo-started\ni=0; while [ ! -e release ] && [ $i -lt 1000 ]; do sleep 0.01; i=$((i + 1)); done"), false);
+    proc::proc.get_apps().push_back(std::move(app));
+    ASSERT_EQ(proc::proc.execute(7, std::make_shared<rtsp_stream::launch_session_t>()), 0);
+    // A running stream makes the launch skip display setup and encoder probing.
+    const other_client_launch_t streaming {crypto::gen_creds("Streaming client", 2048), false};
+    ASSERT_TRUE(streaming.paired && streaming.inserted);
+    const auto credentials = crypto::gen_creds("Early launch client", 2048);
+    ASSERT_FALSE(nvhttp::test_support::add_client("Early", credentials.x509, true).empty());
+
+    const std::jthread stop {[]() {
+      proc::proc.terminate();
+    }};
+    const auto release = util::fail_guard([this]() {
+      std::ofstream {scratch / "release"};
+    });
+    ASSERT_TRUE(wait_for_file("undo-started"));
+
+    const auto client = make_client("early-launch", credentials);
+    const auto answer = client->request("GET", "/launch?appid=0&rikey=00112233445566778899aabbccddeeff&rikeyid=1&localAudioPlayMode=0")->content.string();
+    EXPECT_NE(answer.find("status_code=\"503\""), std::string::npos) << answer;
+    EXPECT_NE(answer.find("The running app is stopping"), std::string::npos) << answer;
+    EXPECT_NE(answer.find("<gamesession>0</gamesession>"), std::string::npos) << answer;
+    EXPECT_EQ(rtsp_stream::test_support::pending_launch(), nullptr) << "A refused launch must not be pending";
+  }
+
+  /**
+   * @brief A resume is refused while the app waits to exit after a terminate, before it configures the display.
+   */
+  TEST_F(LaunchIdentityTest, ResumeRefusedWhileAppStops) {
+    std::vector<proc::ctx_t> original_apps;
+    original_apps.swap(proc::proc.get_apps());
+    const auto restore = util::fail_guard([&original_apps]() {
+      proc::proc.terminate();
+      original_apps.swap(proc::proc.get_apps());
+    });
+    proc::ctx_t app {};
+    app.id = "7";
+    app.name = "Stopping";
+    app.working_dir = scratch.string();
+    // The app records the terminate's stop request and keeps running until released.
+    app.cmd = script("app.sh", "trap 'touch term' TERM\ntouch alive\nwhile [ ! -e release ]; do sleep 0.05; done");
+    app.exit_timeout = 30s;
+    proc::proc.get_apps().push_back(std::move(app));
+    ASSERT_EQ(proc::proc.execute(7, std::make_shared<rtsp_stream::launch_session_t>()), 0);
+    ASSERT_TRUE(wait_for_file("alive"));
+    // A running stream makes the resume skip display setup and encoder probing.
+    const other_client_launch_t streaming {crypto::gen_creds("Streaming client", 2048), false};
+    ASSERT_TRUE(streaming.paired && streaming.inserted);
+    const auto credentials = crypto::gen_creds("Late resume client", 2048);
+    ASSERT_FALSE(nvhttp::test_support::add_client("Late", credentials.x509, true).empty());
+
+    const std::jthread stop {[]() {
+      proc::proc.terminate();
+    }};
+    const auto release = util::fail_guard([this]() {
+      std::ofstream {scratch / "release"};
+    });
+    ASSERT_TRUE(wait_for_file("term")) << "The terminate never asked the app to stop";
+
+    const auto client = make_client("late-resume", credentials);
+    const auto answer = client->request("GET", "/resume?rikey=00112233445566778899aabbccddeeff&rikeyid=1")->content.string();
+    EXPECT_NE(answer.find("status_code=\"503\""), std::string::npos) << answer;
+    EXPECT_NE(answer.find("The running app is stopping"), std::string::npos) << answer;
+    EXPECT_NE(answer.find("<resume>0</resume>"), std::string::npos) << answer;
+    EXPECT_EQ(rtsp_stream::test_support::pending_launch(), nullptr) << "A refused resume must not be pending";
+  }
+
   /**
    * @brief A launch that another launch overtakes while its app prepares is refused, and its app is terminated.
    *

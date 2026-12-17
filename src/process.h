@@ -135,6 +135,16 @@ namespace proc {
      */
     int running();
 
+    /**
+     * @brief Report whether a terminate is in progress.
+     *
+     * @details True from the moment a terminate starts stopping the application, or a status query decides to clean up
+     * an application that exited, until its undo commands have run and the display configuration has been reverted.
+     * A launch let through meanwhile would have its display configuration reverted by that terminate.
+     * @return `true` while a terminate is in progress.
+     */
+    bool terminating() const;
+
     ~proc_t();
 
     /**
@@ -253,6 +263,7 @@ namespace proc {
     bool placebo {};
 
     bool _stopping {};  ///< Whether a terminate is waiting for the application's processes to exit.
+    bool _terminating {};  ///< Whether a terminate is in progress, up to reverting the display configuration.
 
     boost::process::v1::child _process;
     boost::process::v1::group _process_group;

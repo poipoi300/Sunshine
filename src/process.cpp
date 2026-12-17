@@ -335,6 +335,7 @@ namespace proc {
       std::lock_guard started {_state_mutex.mutex};
       _process = std::move(process);
       _process_group = std::move(process_group);
+      _reaped_exit_code.reset();
       _app_launch_time = std::chrono::steady_clock::now();
       if (ec) {
         BOOST_LOG(warning) << "Couldn't run ["sv << command << "]: System: "sv << ec.message();
@@ -355,23 +356,38 @@ namespace proc {
     // them becoming zombies. This must be synchronized carefully with
     // calls to bp::wait() and platf::process_group_running() which both
     // invoke waitpid() under the hood.
-    auto reaper = util::fail_guard([&lifecycle]() {
-      if (lifecycle.owns_lock()) {
-        while (waitpid(-1, nullptr, WNOHANG) > 0);
+    auto reaper = util::fail_guard([this, &lifecycle]() {
+      if (!lifecycle.owns_lock()) {
+        return;
+      }
+      std::lock_guard state {_state_mutex.mutex};
+      const auto app_pid = _process.valid() ? _process.id() : 0;
+      int status;
+      for (pid_t pid; (pid = waitpid(-1, &status, WNOHANG)) > 0;) {
+        if (pid == app_pid) {
+          // The initial app process exited after the checks below found it running. Boost can no longer wait for it
+          // and would report an exit code of 0, so keep the one it exited with.
+          _reaped_exit_code = status;
+        }
       }
     });
 #endif
 
     std::unique_lock state {_state_mutex.mutex};
+    const auto exit_code = [this]() {
+      return _reaped_exit_code.value_or(_process.native_exit_code());
+    };
     if (placebo || (_stopping && _app_id > 0)) {
+      return _app_id;
+    } else if (_process.running()) {
+      // The app is still running while the initial process launched is still running. Checking it before the group
+      // lets Boost wait for it and record its exit code: on POSIX the group check reaps it without recording one, and
+      // Boost then reports an exit code of 0, which the auto-detach check below would take for a successful exit.
       return _app_id;
     } else if (_app.wait_all && _process_group && platf::process_group_running((std::uintptr_t) _process_group.native_handle())) {
       // The app is still running if any process in the group is still running
       return _app_id;
-    } else if (_process.running()) {
-      // The app is still running only if the initial process launched is still running
-      return _app_id;
-    } else if (_app.auto_detach && _process.native_exit_code() == 0 && std::chrono::steady_clock::now() - _app_launch_time < 5s) {
+    } else if (_app.auto_detach && exit_code() == 0 && std::chrono::steady_clock::now() - _app_launch_time < 5s) {
       BOOST_LOG(info) << "App exited gracefully within 5 seconds of launch. Treating the app as a detached command."sv;
       BOOST_LOG(info) << "Adjust this behavior in the Applications tab or apps.json if this is not what you want."sv;
       placebo = true;
@@ -380,7 +396,7 @@ namespace proc {
 
     // Perform cleanup actions now if needed
     if (_process && lifecycle.owns_lock()) {
-      BOOST_LOG(info) << "App exited with code ["sv << _process.native_exit_code() << ']';
+      BOOST_LOG(info) << "App exited with code ["sv << exit_code() << ']';
       state.unlock();
       terminate_locked();
     }
@@ -409,6 +425,7 @@ namespace proc {
       process_group = std::move(_process_group);
       _process = boost::process::v1::child();
       _process_group = boost::process::v1::group();
+      _reaped_exit_code.reset();
       env = _env;
     }
     terminate_process_group(process, process_group, _app.exit_timeout);

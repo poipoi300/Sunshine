@@ -256,6 +256,7 @@ namespace proc {
 
     boost::process::v1::child _process;
     boost::process::v1::group _process_group;
+    std::optional<int> _reaped_exit_code;  ///< Native exit code of `_process` when the POSIX reaper, not Boost, waited for it.
 
     file_t _pipe;
     std::vector<cmd_t>::const_iterator _app_prep_it;

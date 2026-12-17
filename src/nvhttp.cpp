@@ -440,9 +440,42 @@ namespace nvhttp {
   };
 
   /**
+   * @brief Build the check that lets a client's new launch replace the pending launch session.
+   * @details The pending launch is replaceable when it belongs to the same paired client, which retries after its RTSP
+   * setup failed, or when its client is no longer an enabled paired client and so can never stream it. Another enabled
+   * client's pending launch is never replaceable. The check runs under the RTSP launch lock and uses
+   * `find_enabled_client`, so its caller must hold `client_auth_mutex()` whenever it can run.
+   *
+   * @param client_cert Certificate PEM of the client making the new launch.
+   * @return Check for `rtsp_stream::launch_session_raise` and `rtsp_stream::launch_pending`.
+   */
+  rtsp_stream::launch_replaceable_t replaceable_by(std::string client_cert) {
+    return [client_cert = std::move(client_cert)](const rtsp_stream::launch_session_t &pending) {
+      if (pending.client_cert == client_cert) {
+        return true;
+      }
+      const auto certificate = crypto::x509(pending.client_cert);
+      return !certificate || !find_enabled_client(certificate.get());
+    };
+  }
+
+  /**
+   * @brief Check whether a pending launch session blocks a new launch or resume from a client.
+   *
+   * @param client_cert Certificate PEM of the client making the new launch.
+   * @return `true` while another enabled client's launch waits for its RTSP handshake.
+   */
+  bool launch_blocked(const std::string &client_cert) {
+    std::lock_guard lock {client_auth_mutex()};
+    return rtsp_stream::launch_pending(replaceable_by(client_cert));
+  }
+
+  /**
    * @brief Raise a prepared launch session only while its client is still an enabled paired client.
    * @details The raise happens under the authorization lock, so a concurrent disable or unpair is ordered either
-   * before the check, which refuses the launch, or after the raise, where RTSP refuses the session's stream.
+   * before the check, which refuses the launch, or after the raise, where RTSP refuses the session's stream. The
+   * session replaces a pending launch of its own client or of a client that is no longer enabled (see
+   * `replaceable_by`).
    *
    * @param launch_session Prepared launch session carrying the requesting client's certificate.
    * @return Whether the session was raised, or why it was not.
@@ -453,7 +486,7 @@ namespace nvhttp {
     if (!certificate || !find_enabled_client(certificate.get())) {
       return launch_raise_e::unauthorized;
     }
-    return rtsp_stream::launch_session_raise(launch_session) ? launch_raise_e::raised : launch_raise_e::busy;
+    return rtsp_stream::launch_session_raise(launch_session, replaceable_by(launch_session->client_cert)) ? launch_raise_e::raised : launch_raise_e::busy;
   }
 
   /**
@@ -1625,8 +1658,8 @@ namespace nvhttp {
 
     // Refuse before this request changes the shared audio mode, claims its USB channel, configures the display or
     // starts the app. Only this server's single thread raises launches (see start()), so none can become pending after
-    // this check.
-    if (rtsp_stream::launch_pending()) {
+    // this check. A pending launch of this client, or of a client that lost access, is replaced instead.
+    if (launch_blocked(client->certificate)) {
       refuse_unraised_launch(tree, launch_raise_e::busy, "root.gamesession");
       return;
     }
@@ -1692,7 +1725,8 @@ namespace nvhttp {
 
     if (const auto raised = raise_authorized_launch(launch_session); raised != launch_raise_e::raised) {
       // Nobody may stream the app this launch started: its client was disabled or unpaired while the launch was
-      // prepared, or, unreachable while the check above holds, another launch became pending.
+      // prepared, or the pending launch the check above let it replace belongs again to an enabled client, or another
+      // launch became pending, which the single server thread rules out.
       if (appid > 0) {
         proc::proc.terminate();
       }
@@ -1760,8 +1794,9 @@ namespace nvhttp {
       return;
     }
 
-    // Refuse before this request changes the shared audio mode, claims its USB channel or configures the display.
-    if (rtsp_stream::launch_pending()) {
+    // Refuse before this request changes the shared audio mode, claims its USB channel or configures the display. A
+    // pending launch of this client, or of a client that lost access, is replaced instead.
+    if (launch_blocked(client->certificate)) {
       refuse_unraised_launch(tree, launch_raise_e::busy, "root.resume");
       return;
     }

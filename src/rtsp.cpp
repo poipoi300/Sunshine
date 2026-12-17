@@ -565,10 +565,16 @@ namespace rtsp_stream {
      * @note If the client does not begin streaming within the ping_timeout,
      *       the session will be discarded.
      * @param launch_session Streaming session information.
-     * @return `true` when raised; `false` when another launch session is still pending.
+     * @param replaceable Optional check that lets this session replace the pending one.
+     * @return `true` when raised; `false` when another launch session is still pending and not replaceable.
      */
-    bool session_raise(std::shared_ptr<launch_session_t> launch_session) {
+    bool session_raise(std::shared_ptr<launch_session_t> launch_session, const launch_replaceable_t &replaceable) {
       std::lock_guard lock {_launch_mutex};
+
+      if (const auto pending = launch_event.view(0s); pending && replaceable && replaceable(*pending)) {
+        BOOST_LOG(debug) << "Replacing pending launch session: "sv << pending->unique_id;
+        discard_pending_launch_locked();
+      }
 
       // If a launch event is still pending, don't overwrite it.
       if (launch_event.view(0s)) {
@@ -593,12 +599,22 @@ namespace rtsp_stream {
     }
 
     /**
-     * @brief Check whether a launch session is waiting for its RTSP handshake.
-     * @return `true` while a launch session is pending.
+     * @brief Check whether a launch session is waiting for its RTSP handshake and would block a new launch.
+     * @param replaceable Optional check that marks the pending launch session as replaceable by the new launch.
+     * @return `true` while a launch session is pending and `replaceable` does not accept replacing it.
      */
-    bool launch_pending() {
+    bool launch_pending(const launch_replaceable_t &replaceable) {
       std::lock_guard lock {_launch_mutex};
-      return launch_event.view(0s) != nullptr;
+      const auto pending = launch_event.view(0s);
+      return pending && !(replaceable && replaceable(*pending));
+    }
+
+    /**
+     * @brief Discard the pending launch session, if any.
+     */
+    void discard_pending_launch() {
+      std::lock_guard lock {_launch_mutex};
+      discard_pending_launch_locked();
     }
 
     /**
@@ -751,6 +767,25 @@ namespace rtsp_stream {
     }
 
   private:
+    /**
+     * @brief Discard the pending launch session, if any, with `_launch_mutex` held.
+     * @details Cancels its launch timer and closes its direct USB video channel. A timer completion already queued for
+     * it finds another session, or none, pending and discards nothing.
+     */
+    void discard_pending_launch_locked() {
+      if (!launch_event.view(0s)) {
+        return;
+      }
+      raised_timer.cancel();
+      auto discarded = launch_event.pop(0s);
+#ifdef __linux__
+      if (discarded->direct_usb_video) {
+        discarded->direct_usb_video->close();
+      }
+#endif
+      BOOST_LOG(debug) << "Discarded pending launch session: "sv << discarded->unique_id;
+    }
+
     std::unordered_map<std::string_view, cmd_func_t> _map_cmd_cb;
 
     sync_util::sync_t<std::set<std::shared_ptr<stream::session_t>>> _session_slots;
@@ -759,7 +794,9 @@ namespace rtsp_stream {
      * @brief Serializes raising, clearing and expiring the pending launch session, including `raised_timer`.
      * @details Lock order: rtsp `_session_slots`, then nvhttp `client_auth_mutex` (held while raising), then this
      * mutex; the stream control server's `_sessions` lock is also taken before it. While it is held, only the
-     * launch event and the session's direct USB video channel are used, so no other lock is taken after it.
+     * launch event and the session's direct USB video channel are used, so no other lock is taken after it. A
+     * `launch_replaceable_t` check also runs under it, so it must take no lock; nvhttp's check relies on the
+     * `client_auth_mutex` its caller already holds.
      */
     std::mutex _launch_mutex;
 
@@ -772,16 +809,12 @@ namespace rtsp_stream {
 
   rtsp_server_t server {};  ///< Singleton RTSP server used by GameStream launch sessions.
 
-  /**
-   * @brief Queue a launch session until the RTSP client connects.
-   * @return `true` when raised; `false` when another launch session is still pending.
-   */
-  bool launch_session_raise(std::shared_ptr<launch_session_t> launch_session) {
-    return server.session_raise(std::move(launch_session));
+  bool launch_session_raise(std::shared_ptr<launch_session_t> launch_session, const launch_replaceable_t &replaceable) {
+    return server.session_raise(std::move(launch_session), replaceable);
   }
 
-  bool launch_pending() {
-    return server.launch_pending();
+  bool launch_pending(const launch_replaceable_t &replaceable) {
+    return server.launch_pending(replaceable);
   }
 
   void launch_session_clear(uint32_t launch_session_id) {
@@ -797,6 +830,8 @@ namespace rtsp_stream {
 
   void terminate_sessions() {
     server.clear(true);
+    // The pending launch would stream an app that the caller is stopping along with every stream.
+    server.discard_pending_launch();
     input::terminate_gamepads();
   }
 

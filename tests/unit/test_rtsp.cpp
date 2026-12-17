@@ -133,6 +133,68 @@ TEST(RtspLaunchRaiseTest, SecondLaunchIsRefusedWhilePending) {
 }
 
 /**
+ * @brief A launch that the check accepts replaces the pending launch, whose timer then leaves the new launch pending.
+ */
+TEST(RtspLaunchRaiseTest, ReplaceablePendingLaunchIsReplaced) {
+  auto first = std::make_shared<rtsp_stream::launch_session_t>();
+  first->id = 211;
+#ifdef __linux__
+  first->direct_usb_video = std::make_shared<usb_stream_tunnel::video_channel>();
+#endif
+  ASSERT_TRUE(rtsp_stream::launch_session_raise(first));
+  auto second = std::make_shared<rtsp_stream::launch_session_t>();
+  second->id = 212;
+  const auto cleanup = util::fail_guard([]() {
+    if (const auto pending = rtsp_stream::test_support::pending_launch()) {
+      rtsp_stream::launch_session_clear(pending->id);
+    }
+  });
+
+  EXPECT_FALSE(rtsp_stream::launch_pending([](const rtsp_stream::launch_session_t &pending) {
+    return pending.id == 211;
+  }))
+    << "A replaceable launch must not block";
+  EXPECT_TRUE(rtsp_stream::launch_pending([](const rtsp_stream::launch_session_t &) {
+    return false;
+  }));
+  EXPECT_TRUE(rtsp_stream::launch_session_raise(second, [](const rtsp_stream::launch_session_t &pending) {
+    return pending.id == 211;
+  }));
+  EXPECT_EQ(rtsp_stream::test_support::pending_launch(), second);
+#ifdef __linux__
+  EXPECT_FALSE(first->direct_usb_video->active()) << "A replaced launch releases its direct USB video channel";
+#endif
+
+  // A timer completion queued for the replaced launch must not discard the new one.
+  rtsp_stream::test_support::expire_launch(first);
+  EXPECT_EQ(rtsp_stream::test_support::pending_launch(), second);
+}
+
+/**
+ * @brief Terminating every session also discards the pending launch and releases its direct USB video channel.
+ */
+TEST(RtspLaunchRaiseTest, TerminateSessionsDiscardsPendingLaunch) {
+  auto pending = std::make_shared<rtsp_stream::launch_session_t>();
+  pending->id = 221;
+#ifdef __linux__
+  pending->direct_usb_video = std::make_shared<usb_stream_tunnel::video_channel>();
+#endif
+  ASSERT_TRUE(rtsp_stream::launch_session_raise(pending));
+  const auto cleanup = util::fail_guard([&pending]() {
+    rtsp_stream::launch_session_clear(pending->id);
+  });
+
+  rtsp_stream::terminate_sessions();
+  EXPECT_EQ(rtsp_stream::test_support::pending_launch(), nullptr);
+#ifdef __linux__
+  EXPECT_FALSE(pending->direct_usb_video->active()) << "A discarded launch releases its direct USB video channel";
+#endif
+
+  rtsp_stream::terminate_sessions();
+  EXPECT_EQ(rtsp_stream::test_support::pending_launch(), nullptr) << "Terminating with no pending launch discards nothing";
+}
+
+/**
  * @brief A launch timer completion discards only the launch session it was armed for.
  */
 TEST(RtspLaunchTimerTest, ExpiryDiscardsOnlyTheSessionItWasArmedFor) {

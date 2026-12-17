@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <filesystem>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
@@ -213,9 +214,14 @@ namespace proc {
   }
 
   int proc_t::execute(int app_id, std::shared_ptr<rtsp_stream::launch_session_t> launch_session) {
-    // Ensure starting from a clean slate
-    terminate();
+    std::lock_guard lifecycle {_lifecycle_mutex.mutex};
 
+    // Ensure starting from a clean slate
+    terminate_locked();
+
+    // Commands run from this copy, so a concurrent app list refresh cannot change the environment under them.
+    boost::process::v1::environment env;
+    std::unique_lock state {_state_mutex.mutex};
     auto iter = std::find_if(_apps.begin(), _apps.end(), [&app_id](const auto app) {
       return app.id == std::to_string(app_id);
     });
@@ -225,6 +231,7 @@ namespace proc {
       return 404;
     }
 
+    // `_app` and the prep iterators change only under the lifecycle lock, so the rest of the launch reads them unlocked.
     _app_id = app_id;
     _app = *iter;
     _app_prep_begin = std::begin(_app.prep_cmds);
@@ -254,6 +261,8 @@ namespace proc {
         break;
     }
     _env["SUNSHINE_CLIENT_AUDIO_SURROUND_PARAMS"] = launch_session->surround_params;
+    env = _env;
+    state.unlock();
 
     if (!_app.output.empty() && _app.output != "null"sv) {
 #ifdef _WIN32
@@ -273,7 +282,7 @@ namespace proc {
     std::error_code ec;
     // Executed when returning from function
     auto fg = util::fail_guard([this]() {
-      terminate();
+      terminate_locked();
     });
 
     for (; _app_prep_it != std::end(_app.prep_cmds); ++_app_prep_it) {
@@ -286,10 +295,10 @@ namespace proc {
 
       const auto command = prepare_command(cmd.do_cmd);
       boost::filesystem::path working_dir = _app.working_dir.empty() ?
-                                              find_working_directory(command, _env) :
+                                              find_working_directory(command, env) :
                                               boost::filesystem::path(_app.working_dir);
       BOOST_LOG(info) << "Executing Do Cmd: ["sv << command << ']';
-      auto child = platf::run_command(cmd.elevated, true, command, working_dir, _env, _pipe.get(), ec, nullptr);
+      auto child = platf::run_command(cmd.elevated, true, command, working_dir, env, _pipe.get(), ec, nullptr);
 
       if (!wait_for_prep_command(child, command, ec, _app.cmd.empty())) {
         return -1;
@@ -299,10 +308,10 @@ namespace proc {
     for (auto &cmd : _app.detached) {
       const auto command = prepare_command(cmd);
       boost::filesystem::path working_dir = _app.working_dir.empty() ?
-                                              find_working_directory(command, _env) :
+                                              find_working_directory(command, env) :
                                               boost::filesystem::path(_app.working_dir);
       BOOST_LOG(info) << "Spawning ["sv << command << "] in ["sv << working_dir << ']';
-      auto child = platf::run_command(_app.elevated, true, command, working_dir, _env, _pipe.get(), ec, nullptr);
+      auto child = platf::run_command(_app.elevated, true, command, working_dir, env, _pipe.get(), ec, nullptr);
       if (ec) {
         BOOST_LOG(warning) << "Couldn't spawn ["sv << command << "]: System: "sv << ec.message();
       } else {
@@ -312,21 +321,26 @@ namespace proc {
 
     if (_app.cmd.empty()) {
       BOOST_LOG(info) << "Executing [Desktop]"sv;
+      std::lock_guard started {_state_mutex.mutex};
       placebo = true;
+      _app_launch_time = std::chrono::steady_clock::now();
     } else {
       const auto command = prepare_command(_app.cmd);
       boost::filesystem::path working_dir = _app.working_dir.empty() ?
-                                              find_working_directory(command, _env) :
+                                              find_working_directory(command, env) :
                                               boost::filesystem::path(_app.working_dir);
       BOOST_LOG(info) << "Executing: ["sv << command << "] in ["sv << working_dir << ']';
-      _process = platf::run_command(_app.elevated, true, command, working_dir, _env, _pipe.get(), ec, &_process_group);
+      boost::process::v1::group process_group;
+      auto process = platf::run_command(_app.elevated, true, command, working_dir, env, _pipe.get(), ec, &process_group);
+      std::lock_guard started {_state_mutex.mutex};
+      _process = std::move(process);
+      _process_group = std::move(process_group);
+      _app_launch_time = std::chrono::steady_clock::now();
       if (ec) {
         BOOST_LOG(warning) << "Couldn't run ["sv << command << "]: System: "sv << ec.message();
         return -1;
       }
     }
-
-    _app_launch_time = std::chrono::steady_clock::now();
 
     fg.disable();
 
@@ -334,17 +348,22 @@ namespace proc {
   }
 
   int proc_t::running() {
+    // A launch or terminate in progress waits for its own commands, so only an idle process manager reaps or cleans up.
+    std::unique_lock lifecycle {_lifecycle_mutex.mutex, std::try_to_lock};
 #ifndef _WIN32
     // On POSIX OSes, we must periodically wait for our children to avoid
     // them becoming zombies. This must be synchronized carefully with
     // calls to bp::wait() and platf::process_group_running() which both
     // invoke waitpid() under the hood.
-    auto reaper = util::fail_guard([]() {
-      while (waitpid(-1, nullptr, WNOHANG) > 0);
+    auto reaper = util::fail_guard([&lifecycle]() {
+      if (lifecycle.owns_lock()) {
+        while (waitpid(-1, nullptr, WNOHANG) > 0);
+      }
     });
 #endif
 
-    if (placebo) {
+    std::unique_lock state {_state_mutex.mutex};
+    if (placebo || (_stopping && _app_id > 0)) {
       return _app_id;
     } else if (_app.wait_all && _process_group && platf::process_group_running((std::uintptr_t) _process_group.native_handle())) {
       // The app is still running if any process in the group is still running
@@ -360,21 +379,43 @@ namespace proc {
     }
 
     // Perform cleanup actions now if needed
-    if (_process) {
+    if (_process && lifecycle.owns_lock()) {
       BOOST_LOG(info) << "App exited with code ["sv << _process.native_exit_code() << ']';
-      terminate();
+      state.unlock();
+      terminate_locked();
     }
 
     return 0;
   }
 
   void proc_t::terminate() {
+    std::lock_guard lifecycle {_lifecycle_mutex.mutex};
+    terminate_locked();
+  }
+
+  void proc_t::terminate_locked() {
     input::terminate_gamepads();
     std::error_code ec;
-    placebo = false;
-    terminate_process_group(_process, _process_group, _app.exit_timeout);
-    _process = boost::process::v1::child();
-    _process_group = boost::process::v1::group();
+    boost::process::v1::child process;
+    boost::process::v1::group process_group;
+    boost::process::v1::environment env;
+    {
+      // The processes are stopped outside the state lock; until they are gone, running() still reports the
+      // application, so a new launch is refused as it was while the processes themselves were waited for.
+      std::lock_guard state {_state_mutex.mutex};
+      _stopping = true;
+      placebo = false;
+      process = std::move(_process);
+      process_group = std::move(_process_group);
+      _process = boost::process::v1::child();
+      _process_group = boost::process::v1::group();
+      env = _env;
+    }
+    terminate_process_group(process, process_group, _app.exit_timeout);
+    {
+      std::lock_guard state {_state_mutex.mutex};
+      _stopping = false;
+    }
 
     for (; _app_prep_it != _app_prep_begin; --_app_prep_it) {
       auto &cmd = *(_app_prep_it - 1);
@@ -385,10 +426,10 @@ namespace proc {
 
       const auto command = prepare_command(cmd.undo_cmd);
       boost::filesystem::path working_dir = _app.working_dir.empty() ?
-                                              find_working_directory(command, _env) :
+                                              find_working_directory(command, env) :
                                               boost::filesystem::path(_app.working_dir);
       BOOST_LOG(info) << "Executing Undo Cmd: ["sv << command << ']';
-      auto child = platf::run_command(cmd.elevated, true, command, working_dir, _env, _pipe.get(), ec, nullptr);
+      auto child = platf::run_command(cmd.elevated, true, command, working_dir, env, _pipe.get(), ec, nullptr);
 
       if (ec) {
         BOOST_LOG(warning) << "System: "sv << ec.message();
@@ -404,26 +445,28 @@ namespace proc {
 
     _pipe.reset();
 
-    bool has_run = _app_id > 0;
+    bool has_run;
+    {
+      std::lock_guard state {_state_mutex.mutex};
+      has_run = _app_id > 0;
+    }
 
     // Only show the Stopped notification if we actually have an app to stop
     // Since terminate() is always run when a new app has started
-    if (proc::proc.get_last_run_app_name().length() > 0 && has_run) {
+    if (_app.name.length() > 0 && has_run) {
 #if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
-      system_tray::update_tray_stopped(proc::proc.get_last_run_app_name());
+      system_tray::update_tray_stopped(_app.name);
 #endif
 
       display_device::revert_configuration();
     }
 
+    std::lock_guard state {_state_mutex.mutex};
     _app_id = -1;
   }
 
-  const std::vector<ctx_t> &proc_t::get_apps() const {
-    return _apps;
-  }
-
-  std::vector<ctx_t> &proc_t::get_apps() {
+  std::vector<ctx_t> proc_t::get_apps_snapshot() const {
+    std::lock_guard state {_state_mutex.mutex};
     return _apps;
   }
 
@@ -432,19 +475,23 @@ namespace proc {
   // Returns default image if image configuration is not set.
   // Returns http content-type header compatible image type.
   std::string proc_t::get_app_image(int app_id) {
+    std::unique_lock state {_state_mutex.mutex};
     auto iter = std::find_if(_apps.begin(), _apps.end(), [&app_id](const auto app) {
       return app.id == std::to_string(app_id);
     });
     auto app_image_path = iter == _apps.end() ? std::string() : iter->image_path;
+    state.unlock();
 
     return validate_app_image_path(app_image_path);
   }
 
   std::string proc_t::get_last_run_app_name() {
+    std::lock_guard state {_state_mutex.mutex};
     return _app.name;
   }
 
   void proc_t::update_apps_and_env(proc_t &&other) {
+    std::lock_guard state {_state_mutex.mutex};
     if (_app_id > 0 || placebo) {
       // Preserve session-specific environment variables for the running app
       for (const auto &var : _env) {
@@ -878,6 +925,8 @@ namespace proc {
    * so that the in-flight streaming session can still be terminated properly.
    */
   void refresh(const std::string &file_name) {
+    static std::mutex refresh_mutex;  ///< Serializes refreshes from the web UI and GameStream threads; taken before the state lock.
+    std::lock_guard lock {refresh_mutex};
     static std::optional<std::filesystem::file_time_type> last_apps_file_update;  ///< Timestamp of the last successful apps.json parse, or nullopt if never parsed.
 
     std::error_code ec;

@@ -246,6 +246,34 @@ namespace {
   }
 
   /**
+   * @brief An enabled client receives the configured applications from `/applist`.
+   */
+  TEST_F(LaunchIdentityTest, EnabledPeerListsConfiguredApps) {
+    const auto credentials = crypto::gen_creds("App list client", 2048);
+    ASSERT_FALSE(nvhttp::test_support::add_client("Apps", credentials.x509, true).empty());
+
+    // The route refreshes from the apps file first; a missing file leaves the configured list in place.
+    const auto original_apps_file = config::stream.file_apps;
+    config::stream.file_apps = (scratch / "missing-apps.json").string();
+    std::vector<proc::ctx_t> original_apps;
+    original_apps.swap(proc::proc.get_apps());
+    const auto restore = util::fail_guard([&]() {
+      original_apps.swap(proc::proc.get_apps());
+      config::stream.file_apps = original_apps_file;
+    });
+    proc::ctx_t app;
+    app.id = "31";
+    app.name = "Listed App";
+    proc::proc.get_apps().push_back(std::move(app));
+
+    const auto client = make_client("apps", credentials);
+    const auto listed = client->request("GET", "/applist")->content.string();
+    EXPECT_NE(listed.find("status_code=\"200\""), std::string::npos) << listed;
+    EXPECT_NE(listed.find("<AppTitle>Listed App</AppTitle>"), std::string::npos) << listed;
+    EXPECT_NE(listed.find("<ID>31</ID>"), std::string::npos) << listed;
+  }
+
+  /**
    * @brief Raw TLS client that requests `/serverinfo` and then leaves the connection to the test.
    */
   struct serverinfo_tls_client_t {

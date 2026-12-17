@@ -676,6 +676,75 @@ namespace {
   }
 
   /**
+   * @brief A launch refused for a missing parameter reports its result in `gamesession`, as launch responses do.
+   */
+  TEST_F(LaunchIdentityTest, LaunchMissingParameterReportsGamesession) {
+    const auto credentials = crypto::gen_creds("Incomplete launch client", 2048);
+    ASSERT_FALSE(nvhttp::test_support::add_client("Incomplete", credentials.x509, true).empty());
+
+    const auto client = make_client("incomplete-launch", credentials);
+    const auto answer = client->request("GET", "/launch?appid=0")->content.string();
+    EXPECT_NE(answer.find("status_code=\"400\""), std::string::npos) << answer;
+    EXPECT_NE(answer.find("<gamesession>0</gamesession>"), std::string::npos) << answer;
+    EXPECT_EQ(answer.find("<resume>"), std::string::npos) << answer;
+  }
+
+  /**
+   * @brief A launch refused because an app already runs reports its result in `gamesession`, as launch responses do.
+   */
+  TEST_F(LaunchIdentityTest, LaunchWhileAppRunsReportsGamesession) {
+    std::vector<proc::ctx_t> original_apps;
+    original_apps.swap(proc::proc.get_apps());
+    const auto restore = util::fail_guard([&original_apps]() {
+      proc::proc.terminate();
+      original_apps.swap(proc::proc.get_apps());
+    });
+    proc::ctx_t desktop {};
+    desktop.id = "5";
+    desktop.name = "Running desktop";
+    proc::proc.get_apps().push_back(std::move(desktop));
+    ASSERT_EQ(proc::proc.execute(5, std::make_shared<rtsp_stream::launch_session_t>()), 0);
+    const auto credentials = crypto::gen_creds("Second launch client", 2048);
+    ASSERT_FALSE(nvhttp::test_support::add_client("Second", credentials.x509, true).empty());
+
+    const auto client = make_client("second-launch", credentials);
+    const auto answer = client->request("GET", "/launch?appid=5&rikey=00112233445566778899aabbccddeeff&rikeyid=1&localAudioPlayMode=0")->content.string();
+    EXPECT_NE(answer.find("status_code=\"400\""), std::string::npos) << answer;
+    EXPECT_NE(answer.find("<gamesession>0</gamesession>"), std::string::npos) << answer;
+    EXPECT_EQ(answer.find("<resume>"), std::string::npos) << answer;
+  }
+
+  /**
+   * @brief A resume refused for lacking mandatory encryption reports its result in `resume`, as resume responses do.
+   */
+  TEST_F(LaunchIdentityTest, ResumeWithoutMandatoryEncryptionReportsResume) {
+    std::vector<proc::ctx_t> original_apps;
+    original_apps.swap(proc::proc.get_apps());
+    const auto original_encryption = std::exchange(config::stream.lan_encryption_mode, config::ENCRYPTION_MODE_MANDATORY);
+    const auto restore = util::fail_guard([&original_apps, original_encryption]() {
+      config::stream.lan_encryption_mode = original_encryption;
+      proc::proc.terminate();
+      original_apps.swap(proc::proc.get_apps());
+    });
+    proc::ctx_t desktop {};
+    desktop.id = "5";
+    desktop.name = "Encrypted desktop";
+    proc::proc.get_apps().push_back(std::move(desktop));
+    ASSERT_EQ(proc::proc.execute(5, std::make_shared<rtsp_stream::launch_session_t>()), 0);
+    // A running stream makes the resume skip display setup and encoder probing.
+    const other_client_launch_t streaming {crypto::gen_creds("Streaming client", 2048), false};
+    ASSERT_TRUE(streaming.paired && streaming.inserted);
+    const auto credentials = crypto::gen_creds("Unencrypted resume client", 2048);
+    ASSERT_FALSE(nvhttp::test_support::add_client("Unencrypted", credentials.x509, true).empty());
+
+    const auto client = make_client("unencrypted-resume", credentials);
+    const auto answer = client->request("GET", "/resume?rikey=00112233445566778899aabbccddeeff&rikeyid=1")->content.string();
+    EXPECT_NE(answer.find("status_code=\"403\""), std::string::npos) << answer;
+    EXPECT_NE(answer.find("<resume>0</resume>"), std::string::npos) << answer;
+    EXPECT_EQ(answer.find("<gamesession>"), std::string::npos) << answer;
+  }
+
+  /**
    * @brief A prepared launch is raised for RTSP only while its client is still enabled.
    */
   TEST_F(LaunchIdentityTest, RaiseRequiresEnabledClient) {

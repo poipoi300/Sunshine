@@ -565,8 +565,9 @@ namespace rtsp_stream {
      * @note If the client does not begin streaming within the ping_timeout,
      *       the session will be discarded.
      * @param launch_session Streaming session information.
+     * @return `true` when raised; `false` when another launch session is still pending.
      */
-    void session_raise(std::shared_ptr<launch_session_t> launch_session) {
+    bool session_raise(std::shared_ptr<launch_session_t> launch_session) {
       std::lock_guard lock {_launch_mutex};
 
       // If a launch event is still pending, don't overwrite it.
@@ -576,7 +577,7 @@ namespace rtsp_stream {
           launch_session->direct_usb_video->close();
         }
 #endif
-        return;
+        return false;
       }
 
       // Raise the new launch session to prepare for the RTSP handshake
@@ -588,6 +589,16 @@ namespace rtsp_stream {
       raised_timer.async_wait([this, armed = std::move(armed)](const boost::system::error_code &ec) {
         expire_launch(armed, ec);
       });
+      return true;
+    }
+
+    /**
+     * @brief Check whether a launch session is waiting for its RTSP handshake.
+     * @return `true` while a launch session is pending.
+     */
+    bool launch_pending() {
+      std::lock_guard lock {_launch_mutex};
+      return launch_event.view(0s) != nullptr;
     }
 
     /**
@@ -763,9 +774,14 @@ namespace rtsp_stream {
 
   /**
    * @brief Queue a launch session until the RTSP client connects.
+   * @return `true` when raised; `false` when another launch session is still pending.
    */
-  void launch_session_raise(std::shared_ptr<launch_session_t> launch_session) {
-    server.session_raise(std::move(launch_session));
+  bool launch_session_raise(std::shared_ptr<launch_session_t> launch_session) {
+    return server.session_raise(std::move(launch_session));
+  }
+
+  bool launch_pending() {
+    return server.launch_pending();
   }
 
   void launch_session_clear(uint32_t launch_session_id) {

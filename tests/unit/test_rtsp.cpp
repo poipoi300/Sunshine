@@ -106,6 +106,33 @@ TEST(RtspSessionAuthorizationTest, InsertRequiresEnabledClient) {
 }
 
 /**
+ * @brief A launch raised while another is pending is refused, releasing its direct USB video channel.
+ */
+TEST(RtspLaunchRaiseTest, SecondLaunchIsRefusedWhilePending) {
+  auto first = std::make_shared<rtsp_stream::launch_session_t>();
+  first->id = 201;
+  ASSERT_TRUE(rtsp_stream::launch_session_raise(first));
+  const auto cleanup = util::fail_guard([&first]() {
+    rtsp_stream::launch_session_clear(first->id);
+  });
+  EXPECT_TRUE(rtsp_stream::launch_pending());
+
+  auto second = std::make_shared<rtsp_stream::launch_session_t>();
+  second->id = 202;
+#ifdef __linux__
+  second->direct_usb_video = std::make_shared<usb_stream_tunnel::video_channel>();
+#endif
+  EXPECT_FALSE(rtsp_stream::launch_session_raise(second));
+  EXPECT_EQ(rtsp_stream::test_support::pending_launch(), first);
+#ifdef __linux__
+  EXPECT_FALSE(second->direct_usb_video->active()) << "A refused launch releases its direct USB video channel";
+#endif
+
+  rtsp_stream::launch_session_clear(first->id);
+  EXPECT_FALSE(rtsp_stream::launch_pending());
+}
+
+/**
  * @brief A launch timer completion discards only the launch session it was armed for.
  */
 TEST(RtspLaunchTimerTest, ExpiryDiscardsOnlyTheSessionItWasArmedFor) {

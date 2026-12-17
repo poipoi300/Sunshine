@@ -431,22 +431,50 @@ namespace nvhttp {
   }
 
   /**
+   * @brief Outcome of raising a prepared launch session.
+   */
+  enum class launch_raise_e {
+    raised,  ///< The session waits for its client's RTSP handshake.
+    unauthorized,  ///< The client is no longer an enabled paired client.
+    busy,  ///< Another launch session is still waiting for its RTSP handshake.
+  };
+
+  /**
    * @brief Raise a prepared launch session only while its client is still an enabled paired client.
    * @details The raise happens under the authorization lock, so a concurrent disable or unpair is ordered either
    * before the check, which refuses the launch, or after the raise, where RTSP refuses the session's stream.
    *
    * @param launch_session Prepared launch session carrying the requesting client's certificate.
-   * @return `true` when the session was passed to `rtsp_stream::launch_session_raise`; `false` when the client is no
-   * longer enabled.
+   * @return Whether the session was raised, or why it was not.
    */
-  bool raise_authorized_launch(const std::shared_ptr<rtsp_stream::launch_session_t> &launch_session) {
+  launch_raise_e raise_authorized_launch(const std::shared_ptr<rtsp_stream::launch_session_t> &launch_session) {
     const auto certificate = crypto::x509(launch_session->client_cert);
     std::lock_guard lock {client_auth_mutex()};
     if (!certificate || !find_enabled_client(certificate.get())) {
-      return false;
+      return launch_raise_e::unauthorized;
     }
-    rtsp_stream::launch_session_raise(launch_session);
-    return true;
+    return rtsp_stream::launch_session_raise(launch_session) ? launch_raise_e::raised : launch_raise_e::busy;
+  }
+
+  /**
+   * @brief Refuse a launch or resume whose session cannot be raised.
+   * @details GameStream hosts keep a single pending launch, and an RTSP connection takes whichever launch is pending,
+   * so while another launch waits for its client's RTSP handshake, answering success would hand this client that
+   * other client's session.
+   *
+   * @param tree Response tree to populate.
+   * @param reason Why the session cannot be raised: `busy` or `unauthorized`.
+   * @param result Response field that reports the launch or resume result.
+   */
+  void refuse_unraised_launch(pt::ptree &tree, launch_raise_e reason, const char *result) {
+    if (reason == launch_raise_e::busy) {
+      tree.put("root.<xmlattr>.status_code", 503);
+      tree.put("root.<xmlattr>.status_message", "Another launch is waiting for its stream to start; try again shortly");
+    } else {
+      tree.put("root.<xmlattr>.status_code", 403);
+      tree.put("root.<xmlattr>.status_message", "An enabled paired client is required");
+    }
+    tree.put(result, 0);
   }
 
   /**
@@ -1595,6 +1623,14 @@ namespace nvhttp {
       return;
     }
 
+    // Refuse before this request changes the shared audio mode, claims its USB channel, configures the display or
+    // starts the app. Only this server's single thread raises launches (see start()), so none can become pending after
+    // this check.
+    if (rtsp_stream::launch_pending()) {
+      refuse_unraised_launch(tree, launch_raise_e::busy, "root.gamesession");
+      return;
+    }
+
     host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
     auto launch_session = make_launch_session(host_audio, args, *client);
 
@@ -1654,14 +1690,15 @@ namespace nvhttp {
       }
     }
 
-    if (!raise_authorized_launch(launch_session)) {
-      // The client was disabled or unpaired while its launch was prepared, so nobody may stream the app it started.
+    if (const auto raised = raise_authorized_launch(launch_session); raised != launch_raise_e::raised) {
+      // Nobody may stream the app this launch started: its client was disabled or unpaired while the launch was
+      // prepared, or, unreachable while the check above holds, another launch became pending.
       if (appid > 0) {
         proc::proc.terminate();
       }
-      tree.put("root.<xmlattr>.status_code", 403);
-      tree.put("root.<xmlattr>.status_message", "An enabled paired client is required");
-      tree.put("root.gamesession", 0);
+      // A pending launch configured the display it waits to stream, so leave the display to that launch.
+      revert_display_configuration = revert_display_configuration && raised != launch_raise_e::busy;
+      refuse_unraised_launch(tree, raised, "root.gamesession");
       return;
     }
 
@@ -1720,6 +1757,12 @@ namespace nvhttp {
       tree.put("root.<xmlattr>.status_code", 503);
       tree.put("root.<xmlattr>.status_message", "No running app to resume");
 
+      return;
+    }
+
+    // Refuse before this request changes the shared audio mode, claims its USB channel or configures the display.
+    if (rtsp_stream::launch_pending()) {
+      refuse_unraised_launch(tree, launch_raise_e::busy, "root.resume");
       return;
     }
 
@@ -1786,10 +1829,9 @@ namespace nvhttp {
       return;
     }
 
-    if (!raise_authorized_launch(launch_session)) {
-      tree.put("root.<xmlattr>.status_code", 403);
-      tree.put("root.<xmlattr>.status_message", "An enabled paired client is required");
-      tree.put("root.resume", 0);
+    if (const auto raised = raise_authorized_launch(launch_session); raised != launch_raise_e::raised) {
+      // The running app belongs to the streaming session, so a refused resume leaves it running.
+      refuse_unraised_launch(tree, raised, "root.resume");
       return;
     }
 
@@ -2006,6 +2048,8 @@ namespace nvhttp {
     // launch will store it in host_audio
     bool host_audio {};
 
+    // Launch and resume are raised only from this server's handlers. Its default single thread (config.thread_pool_size)
+    // keeps a launch from becoming pending between their busy check and their raise.
     https_server_t https_server {config::nvhttp.cert, config::nvhttp.pkey};
     http_server_t http_server;
 
@@ -2188,6 +2232,10 @@ namespace nvhttp {
   #endif
           response->write(session->client_name + "\n" + session->client_cert);
         };
+        // Report the host audio choice that launch and resume store across requests.
+        server->resource["^/test-host-audio$"]["GET"] = [&host_audio = server->host_audio](resp_https_t response, req_https_t) {
+          response->write(host_audio ? "1" : "0");
+        };
         configure_https_routes(*server, server->host_audio);
       }
       handler_scope = server->handler_runner;
@@ -2202,7 +2250,7 @@ namespace nvhttp {
     }
 
     bool raise_launch(const std::shared_ptr<rtsp_stream::launch_session_t> &launch_session) {
-      return raise_authorized_launch(launch_session);
+      return raise_authorized_launch(launch_session) == launch_raise_e::raised;
     }
 
     void reset_client_state() {

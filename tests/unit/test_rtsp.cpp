@@ -12,8 +12,10 @@
 
 // standard includes
 #include <array>
+#include <filesystem>
 #include <format>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -27,13 +29,78 @@ extern "C" {
 #include <src/audio.h>
 #include <src/config.h>
 #include <src/input.h>
+#include <src/nvhttp.h>
 #include <src/platform/common.h>
 #include <src/platform/virtualhid_input.h>
 #include <src/rtsp.h>
+#include <src/stream.h>
 #ifdef __linux__
   #include <src/usb_stream_tunnel.h>
 #endif
+#include <src/uuid.h>
 #include <src/video.h>
+
+namespace {
+  /**
+   * @brief One enabled paired client in pairing state redirected to a scratch file for the object's lifetime.
+   */
+  struct scoped_paired_client_t {
+    /**
+     * @brief Redirect the pairing state and pair one generated client.
+     */
+    scoped_paired_client_t():
+        scratch {std::filesystem::path {SUNSHINE_TEST_BIN_DIR} / ("rtsp-pairing-" + uuid_util::uuid_t::generate().string())},
+        credentials {crypto::gen_creds("RTSP client", 2048)} {
+      std::filesystem::create_directory(scratch);
+      original_state_file = std::exchange(config::nvhttp.file_state, (scratch / "state.json").string());
+      nvhttp::test_support::reset_client_state();
+      uuid = nvhttp::test_support::add_client("RTSP", credentials.x509, true);
+    }
+
+    /**
+     * @brief Drop the synthetic pairing state and restore the state file option.
+     */
+    ~scoped_paired_client_t() {
+      nvhttp::test_support::reset_client_state();
+      config::nvhttp.file_state = original_state_file;
+      std::error_code ec;
+      std::filesystem::remove_all(scratch, ec);
+    }
+
+    scoped_paired_client_t(const scoped_paired_client_t &) = delete;
+    scoped_paired_client_t &operator=(const scoped_paired_client_t &) = delete;
+
+    std::filesystem::path scratch;  ///< Private directory holding the redirected state file.
+    crypto::creds_t credentials;  ///< Generated client certificate and key.
+    std::string original_state_file;  ///< State file option restored on destruction.
+    std::string uuid;  ///< Paired client identifier.
+  };
+}  // namespace
+
+/**
+ * @brief A streaming session joins the RTSP session list only while its client is still enabled.
+ */
+TEST(RtspSessionAuthorizationTest, InsertRequiresEnabledClient) {
+  scoped_paired_client_t client;
+  ASSERT_FALSE(client.uuid.empty());
+  rtsp_stream::launch_session_t launch_session {};
+  launch_session.client_cert = client.credentials.x509;
+  // Allocation derives stream keys from the launch key and IV that GameStream launches always provide.
+  launch_session.gcm_key.resize(16);
+  launch_session.iv.resize(16);
+  stream::config_t config {};
+  const auto session = stream::session::alloc(config, launch_session);
+
+  ASSERT_TRUE(nvhttp::set_client_enabled(client.uuid, false));
+  EXPECT_FALSE(rtsp_stream::test_support::insert_session(session));
+  EXPECT_EQ(rtsp_stream::session_count(), 0);
+
+  ASSERT_TRUE(nvhttp::set_client_enabled(client.uuid, true));
+  ASSERT_TRUE(rtsp_stream::test_support::insert_session(session));
+  EXPECT_EQ(rtsp_stream::session_count(), 1);
+  rtsp_stream::test_support::remove_session(session);
+  EXPECT_EQ(rtsp_stream::session_count(), 0);
+}
 
 /**
  * @brief The Moonlight compatibility header can be included first before using the C RTSP parser.
@@ -280,6 +347,9 @@ TEST(RtspDescribeTest, SurroundParamsCompensateClientRotationForEveryStreamConfi
 TEST(RtspAnnounceTest, ValidatesH263PlusDimensionsAfterApplyingResolutionCap) {
   using boost::asio::ip::tcp;
 
+  // An enabled client makes the mandatory encryption gate the only source of a 403.
+  scoped_paired_client_t paired_client;
+
   auto &h263p = video::probed_codec_modes().h263p;
   auto &lan_encryption = config::stream.lan_encryption_mode;
   auto &max_width = config::video.max_stream_width;
@@ -348,6 +418,7 @@ TEST(RtspAnnounceTest, ValidatesH263PlusDimensionsAfterApplyingResolutionCap) {
     client.connect(acceptor.local_endpoint());
     auto server_socket = acceptor.accept();
     rtsp_stream::launch_session_t session {};
+    session.client_cert = paired_client.credentials.x509;
     rtsp_stream::cmd_announce(nullptr, server_socket, session, std::move(request));
     server_socket.shutdown(tcp::socket::shutdown_send);
 
@@ -433,6 +504,8 @@ namespace {
 TEST(RtspAnnounceTest, ValidatesDirectUsbVideoNegotiation) {
   // Valid USB requests pass validation and stop at the mandatory encryption gate without starting a stream.
   auto restore = usb_announce_config(true, config::ENCRYPTION_MODE_MANDATORY);
+  // An enabled client makes that gate the only source of a 403.
+  scoped_paired_client_t client;
 
   /**
    * @brief One direct USB video ANNOUNCE validation scenario.
@@ -463,6 +536,7 @@ TEST(RtspAnnounceTest, ValidatesDirectUsbVideoNegotiation) {
     SCOPED_TRACE(std::format("case {} (packetSize={}, expected={})", idx, tc.packet_size, tc.expected_status));
 
     rtsp_stream::launch_session_t session {};
+    session.client_cert = client.credentials.x509;
     if (tc.has_channel) {
       session.direct_usb_video = std::make_shared<usb_stream_tunnel::video_channel>();
       if (tc.close_channel) {
@@ -480,10 +554,13 @@ TEST(RtspAnnounceTest, ValidatesDirectUsbVideoNegotiation) {
  */
 TEST(RtspAnnounceTest, IgnoresUsbAttributesWhenUsbStreamingDisabled) {
   auto restore = usb_announce_config(false, config::ENCRYPTION_MODE_MANDATORY);
+  // An enabled client makes the encryption gate the only source of a 403.
+  scoped_paired_client_t client;
 
   for (const std::string extra_sdp : {"a=x-ml-video.usbStreamVersion:1 \r\n", "a=x-ml-video.usbStreamVersion:1 \r\na=x-ml-video.usbStreamVersion:1 \r\n"}) {
     SCOPED_TRACE(extra_sdp);
     rtsp_stream::launch_session_t session {};
+    session.client_cert = client.credentials.x509;
     // Like any other request, it reaches the encryption gate.
     const auto response = announce(session, extra_sdp);
     EXPECT_TRUE(response.starts_with("RTSP/1.0 403 ")) << response;
@@ -494,7 +571,9 @@ TEST(RtspAnnounceTest, IgnoresUsbAttributesWhenUsbStreamingDisabled) {
  * @brief Verify only an ANNOUNCE that passes every check reserves a direct USB video channel, and only once.
  */
 TEST(RtspAnnounceTest, ReservesDirectUsbVideoChannelOnce) {
+  scoped_paired_client_t client;
   rtsp_stream::launch_session_t session {};
+  session.client_cert = client.credentials.x509;
   session.direct_usb_video = std::make_shared<usb_stream_tunnel::video_channel>();
 
   {
@@ -511,6 +590,27 @@ TEST(RtspAnnounceTest, ReservesDirectUsbVideoChannelOnce) {
     const auto response = announce(session, "a=x-ml-video.usbStreamVersion:1 \r\n");
     EXPECT_TRUE(response.starts_with("RTSP/1.0 461 ")) << response;
   }
+}
+
+/**
+ * @brief ANNOUNCE refuses a launch session whose client was disabled after the launch was raised.
+ */
+TEST(RtspAnnounceTest, RefusesClientDisabledAfterLaunch) {
+  scoped_paired_client_t client;
+  ASSERT_FALSE(client.uuid.empty());
+  rtsp_stream::launch_session_t session {};
+  session.client_cert = client.credentials.x509;
+  // A busy USB channel stops a request that passes the client check before any stream starts.
+  session.direct_usb_video = std::make_shared<usb_stream_tunnel::video_channel>();
+  session.direct_usb_video->streaming = true;
+  auto restore = usb_announce_config(true, config::ENCRYPTION_MODE_NEVER);
+
+  const auto enabled = announce(session, "a=x-ml-video.usbStreamVersion:1 \r\n");
+  EXPECT_TRUE(enabled.starts_with("RTSP/1.0 461 ")) << enabled;
+
+  ASSERT_TRUE(nvhttp::set_client_enabled(client.uuid, false));
+  const auto disabled = announce(session, "a=x-ml-video.usbStreamVersion:1 \r\n");
+  EXPECT_TRUE(disabled.starts_with("RTSP/1.0 403 ")) << disabled;
 }
 
 /**

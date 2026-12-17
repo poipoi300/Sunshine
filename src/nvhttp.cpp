@@ -424,6 +424,31 @@ namespace SimpleWeb {
 }  // namespace SimpleWeb
 
 namespace nvhttp {
+  bool is_enabled_client(const std::string_view certificate_pem) {
+    const auto certificate = crypto::x509(certificate_pem);
+    std::lock_guard lock {client_auth_mutex()};
+    return certificate && find_enabled_client(certificate.get());
+  }
+
+  /**
+   * @brief Raise a prepared launch session only while its client is still an enabled paired client.
+   * @details The raise happens under the authorization lock, so a concurrent disable or unpair is ordered either
+   * before the check, which refuses the launch, or after the raise, where RTSP refuses the session's stream.
+   *
+   * @param launch_session Prepared launch session carrying the requesting client's certificate.
+   * @return `true` when the session was passed to `rtsp_stream::launch_session_raise`; `false` when the client is no
+   * longer enabled.
+   */
+  bool raise_authorized_launch(const std::shared_ptr<rtsp_stream::launch_session_t> &launch_session) {
+    const auto certificate = crypto::x509(launch_session->client_cert);
+    std::lock_guard lock {client_auth_mutex()};
+    if (!certificate || !find_enabled_client(certificate.get())) {
+      return false;
+    }
+    rtsp_stream::launch_session_raise(launch_session);
+    return true;
+  }
+
   /**
    * @brief Authorize a launch or resume using the requesting TLS connection.
    *
@@ -1629,6 +1654,17 @@ namespace nvhttp {
       }
     }
 
+    if (!raise_authorized_launch(launch_session)) {
+      // The client was disabled or unpaired while its launch was prepared, so nobody may stream the app it started.
+      if (appid > 0) {
+        proc::proc.terminate();
+      }
+      tree.put("root.<xmlattr>.status_code", 403);
+      tree.put("root.<xmlattr>.status_message", "An enabled paired client is required");
+      tree.put("root.gamesession", 0);
+      return;
+    }
+
     tree.put("root.<xmlattr>.status_code", 200);
     tree.put(
       "root.sessionUrl0",
@@ -1644,7 +1680,6 @@ namespace nvhttp {
 #ifdef __linux__
     usb_video_guard.disable();
 #endif
-    rtsp_stream::launch_session_raise(launch_session);
 
     // Stream was started successfully, we will revert the config when the app or session terminates
     revert_display_configuration = false;
@@ -1751,6 +1786,13 @@ namespace nvhttp {
       return;
     }
 
+    if (!raise_authorized_launch(launch_session)) {
+      tree.put("root.<xmlattr>.status_code", 403);
+      tree.put("root.<xmlattr>.status_message", "An enabled paired client is required");
+      tree.put("root.resume", 0);
+      return;
+    }
+
     tree.put("root.<xmlattr>.status_code", 200);
     tree.put(
       "root.sessionUrl0",
@@ -1766,7 +1808,6 @@ namespace nvhttp {
 #ifdef __linux__
     usb_video_guard.disable();
 #endif
-    rtsp_stream::launch_session_raise(launch_session);
   }
 
   /**
@@ -1892,18 +1933,55 @@ namespace nvhttp {
   }
 
   /**
-   * @brief Register GameStream launch and resume handlers.
+   * @brief Refuse every HTTPS request whose connection no longer belongs to an enabled paired client.
+   * @details The TLS handshake admits only enabled paired clients, but a client disabled or unpaired afterwards keeps
+   * its open connection. Each registered handler is wrapped, so call this after the last route is added.
    *
-   * @param https_server GameStream HTTPS server to configure.
+   * @param https_server GameStream HTTPS server whose routes and client verification are already configured.
+   */
+  void require_enabled_client(https_server_t &https_server) {
+    const auto gate = [on_verify_failed = https_server.on_verify_failed](auto handler) {
+      return [on_verify_failed, handler = std::move(handler)](resp_https_t response, req_https_t request) {
+        if (!https_server_t::get_launch_client(*request)) {
+          on_verify_failed(std::move(response), std::move(request));
+          return;
+        }
+        handler(std::move(response), std::move(request));
+      };
+    };
+    for (auto &[path, methods] : https_server.resource) {
+      for (auto &[method, handler] : methods) {
+        handler = gate(std::move(handler));
+      }
+    }
+    for (auto &[method, handler] : https_server.default_resource) {
+      handler = gate(std::move(handler));
+    }
+  }
+
+  /**
+   * @brief Register the GameStream HTTPS handlers and require an enabled paired client for every request.
+   *
+   * @param https_server GameStream HTTPS server whose client verification is already configured.
    * @param host_audio Host audio choice shared across launches and resumes.
    */
-  void configure_launch_routes(https_server_t &https_server, bool &host_audio) {
+  void configure_https_routes(https_server_t &https_server, bool &host_audio) {
+    https_server.default_resource["GET"] = not_found<SunshineHTTPS>;
+    https_server.resource["^/serverinfo$"]["GET"] = serverinfo<SunshineHTTPS>;
+    https_server.resource["^/pair$"]["GET"] = [](auto resp, auto req) {
+      pair<SunshineHTTPS>(resp, req);
+    };
+    https_server.resource["^/applist$"]["GET"] = applist;
+    https_server.resource["^/appasset$"]["GET"] = appasset;
     https_server.resource["^/launch$"]["GET"] = [&host_audio](auto resp, auto req) {
       launch(host_audio, resp, req);
     };
     https_server.resource["^/resume$"]["GET"] = [&host_audio](auto resp, auto req) {
       resume(host_audio, resp, req);
     };
+    https_server.resource["^/cancel$"]["GET"] = cancel;
+    // Must follow the last HTTPS route.
+    require_enabled_client(https_server);
   }
 
   void start() {
@@ -1932,16 +2010,7 @@ namespace nvhttp {
     http_server_t http_server;
 
     configure_client_verification(https_server);
-
-    https_server.default_resource["GET"] = not_found<SunshineHTTPS>;
-    https_server.resource["^/serverinfo$"]["GET"] = serverinfo<SunshineHTTPS>;
-    https_server.resource["^/pair$"]["GET"] = [](auto resp, auto req) {
-      pair<SunshineHTTPS>(resp, req);
-    };
-    https_server.resource["^/applist$"]["GET"] = applist;
-    https_server.resource["^/appasset$"]["GET"] = appasset;
-    configure_launch_routes(https_server, host_audio);
-    https_server.resource["^/cancel$"]["GET"] = cancel;
+    configure_https_routes(https_server, host_audio);
 
     const auto bind_address = net::get_bind_address(address_family);
     https_server.config.reuse_address = true;
@@ -2098,10 +2167,10 @@ namespace nvhttp {
       };
 
       auto server = std::make_unique<test_https_server_t>(certificate_file, private_key_file);
-      server->resource["^/appasset$"]["GET"] = appasset;
-      if (launch_requests) {
+      if (!launch_requests) {
+        server->resource["^/appasset$"]["GET"] = appasset;
+      } else {
         configure_client_verification(*server);
-        configure_launch_routes(*server, server->host_audio);
         // Inspect launch preparation without configuring a display or starting an app or stream.
         server->resource["^/test-launch-session$"]["GET"] = [](resp_https_t response, req_https_t request) {
           pt::ptree tree;
@@ -2119,6 +2188,7 @@ namespace nvhttp {
   #endif
           response->write(session->client_name + "\n" + session->client_cert);
         };
+        configure_https_routes(*server, server->host_audio);
       }
       handler_scope = server->handler_runner;
       return server;
@@ -2129,6 +2199,10 @@ namespace nvhttp {
       std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTP>::Request> request
     ) {
       pair<SimpleWeb::HTTP>(std::move(response), std::move(request));
+    }
+
+    bool raise_launch(const std::shared_ptr<rtsp_stream::launch_session_t> &launch_session) {
+      return raise_authorized_launch(launch_session);
     }
 
     void reset_client_state() {

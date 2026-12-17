@@ -441,6 +441,57 @@ TEST_F(ProcessLifecycleTest, RunningCleansUpExitedApp) {
 }
 
 /**
+ * @brief A terminate is reported as in progress until its undo commands finish.
+ */
+TEST_F(ProcessLifecycleTest, TerminatingCoversUndoCommands) {
+  auto process = make_process(script("do.sh", "exit 0"), script("undo.sh", "touch undo-started\n" + wait_for_file_command("release")));
+  ASSERT_EQ(process.execute(7, std::make_shared<rtsp_stream::launch_session_t>()), 0);
+  EXPECT_FALSE(process.terminating());
+
+  std::jthread stop {[&process]() {
+    process.terminate();
+  }};
+  const auto release = util::fail_guard([this]() {
+    touch("release");
+  });
+  ASSERT_TRUE(wait_for_file("undo-started"));
+  EXPECT_EQ(process.running(), 0) << "The app itself is gone while its undo commands run";
+  EXPECT_TRUE(process.terminating());
+
+  touch("release");
+  stop.join();
+  EXPECT_FALSE(process.terminating());
+}
+
+/**
+ * @brief A status query that cleans up an exited application reports the terminate as in progress while undoing it.
+ *
+ * The query also reports the terminate before it releases the state lock to start it; that moment cannot be observed
+ * from a test, so this checks the report during the undo commands.
+ */
+TEST_F(ProcessLifecycleTest, TerminatingCoversCleanupByStatusQuery) {
+  auto process = make_process(script("do.sh", "exit 0"), script("undo.sh", "touch undo-started\n" + wait_for_file_command("release")), script("app.sh", "touch exited\nexit 3"));
+  ASSERT_EQ(process.execute(7, std::make_shared<rtsp_stream::launch_session_t>()), 0);
+  ASSERT_TRUE(wait_for_file("exited"));
+
+  std::jthread query {[&process]() {
+    const auto deadline = std::chrono::steady_clock::now() + 10s;
+    while (process.running() != 0 && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(10ms);
+    }
+  }};
+  const auto release = util::fail_guard([this]() {
+    touch("release");
+  });
+  ASSERT_TRUE(wait_for_file("undo-started"));
+  EXPECT_TRUE(process.terminating());
+
+  touch("release");
+  query.join();
+  EXPECT_FALSE(process.terminating());
+}
+
+/**
  * @brief An auto-detach application that fails right after launch, with wait-all on, is cleaned up rather than kept.
  *
  * Only an application that exits with code 0 within five seconds counts as detached, so the exit code must survive the

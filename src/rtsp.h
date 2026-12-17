@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -127,19 +128,29 @@ namespace rtsp_stream {
   };
 
   /**
+   * @brief Decides whether a new launch may replace the pending launch session.
+   * @details Called with the RTSP launch lock held, so it must not take any lock or call back into `rtsp_stream`.
+   */
+  using launch_replaceable_t = std::function<bool(const launch_session_t &pending)>;
+
+  /**
    * @brief Queue a launch session until the RTSP client connects.
    *
    * @param launch_session Session state prepared by the GameStream launch handler.
+   * @param replaceable Optional check that lets this session replace the pending one; a replaced session is discarded
+   * and its direct USB video channel closed.
    * @return `true` when the session now waits for its RTSP handshake; `false` when another launch session is still
-   * pending, in which case the refused session's direct USB video channel is closed.
+   * pending and not replaceable, in which case the refused session's direct USB video channel is closed.
    */
-  bool launch_session_raise(std::shared_ptr<launch_session_t> launch_session);
+  bool launch_session_raise(std::shared_ptr<launch_session_t> launch_session, const launch_replaceable_t &replaceable = {});
 
   /**
-   * @brief Check whether a launch session is waiting for its RTSP handshake.
-   * @return `true` while a launch session is pending.
+   * @brief Check whether a launch session is waiting for its RTSP handshake and would block a new launch.
+   *
+   * @param replaceable Optional check that marks the pending launch session as replaceable by the new launch.
+   * @return `true` while a launch session is pending and `replaceable` does not accept replacing it.
    */
-  bool launch_pending();
+  bool launch_pending(const launch_replaceable_t &replaceable = {});
 
   /**
    * @brief Clear state for the specified launch session.
@@ -154,7 +165,7 @@ namespace rtsp_stream {
   int session_count();
 
   /**
-   * @brief Terminates all running streaming sessions.
+   * @brief Terminates all running streaming sessions and discards the pending launch session.
    */
   void terminate_sessions();
   /**

@@ -134,6 +134,10 @@ namespace {
         server->io_service->stop();
         server_thread.join();
       }
+      // A launch that replaced a test's pending launch would otherwise stay pending for the next test.
+      if (const auto pending = rtsp_stream::test_support::pending_launch()) {
+        rtsp_stream::launch_session_clear(pending->id);
+      }
       NvhttpHttpsTest::TearDown();
       if (!scratch.empty()) {
         nvhttp::test_support::reset_client_state();
@@ -445,7 +449,8 @@ namespace {
      * @param raise_now Whether to raise the launch now rather than later through `raise()`.
      */
     explicit other_client_launch_t(const crypto::creds_t &credentials, bool raise_now = true) {
-      paired = !nvhttp::test_support::add_client("Other", credentials.x509, true).empty();
+      uuid = nvhttp::test_support::add_client("Other", credentials.x509, true);
+      paired = !uuid.empty();
       launch->id = 5150;
       launch->client_cert = credentials.x509;
       // Allocation derives stream keys from the launch key and IV that GameStream launches always provide.
@@ -481,6 +486,7 @@ namespace {
     std::shared_ptr<rtsp_stream::launch_session_t> launch = std::make_shared<rtsp_stream::launch_session_t>();  ///< The pending launch.
     stream::config_t config {};  ///< Stream configuration used to allocate the session.
     std::shared_ptr<stream::session_t> session;  ///< The other client's running stream session.
+    std::string uuid;  ///< The other client's paired-client UUID.
     bool paired = false;  ///< Whether the other client was paired.
     bool inserted = false;  ///< Whether the stream session joined the RTSP session list.
     bool raised = false;  ///< Whether the launch is pending.
@@ -576,6 +582,97 @@ namespace {
     EXPECT_NE(answer.find("<resume>0</resume>"), std::string::npos) << answer;
     EXPECT_EQ(rtsp_stream::test_support::pending_launch(), pending.launch) << "The other client's launch must stay pending";
     EXPECT_EQ(proc::proc.running(), 5) << "A refused resume must leave the running app alone";
+  }
+
+  /**
+   * @brief A client's new launch replaces its own launch that still waits for its RTSP handshake.
+   */
+  TEST_F(LaunchIdentityTest, LaunchReplacesOwnPendingLaunch) {
+    const auto credentials = crypto::gen_creds("Retrying launch client", 2048);
+    const other_client_launch_t pending {credentials};
+    ASSERT_TRUE(pending.paired && pending.inserted && pending.raised);
+
+    const auto client = make_client("retrying-launch", credentials);
+    const auto answer = client->request("GET", "/launch?appid=0&rikey=00112233445566778899aabbccddeeff&rikeyid=1&localAudioPlayMode=0")->content.string();
+    EXPECT_NE(answer.find("status_code=\"200\""), std::string::npos) << answer;
+    EXPECT_NE(answer.find("<gamesession>1</gamesession>"), std::string::npos) << answer;
+    const auto replacement = rtsp_stream::test_support::pending_launch();
+    ASSERT_NE(replacement, nullptr);
+    EXPECT_NE(replacement, pending.launch) << "The retry must replace the client's earlier launch";
+    EXPECT_EQ(replacement->client_cert, credentials.x509);
+  }
+
+  /**
+   * @brief A client's resume replaces its own launch that still waits for its RTSP handshake, and the app keeps running.
+   */
+  TEST_F(LaunchIdentityTest, ResumeReplacesOwnPendingLaunch) {
+    std::vector<proc::ctx_t> original_apps;
+    original_apps.swap(proc::proc.get_apps());
+    const auto restore = util::fail_guard([&original_apps]() {
+      proc::proc.terminate();
+      original_apps.swap(proc::proc.get_apps());
+    });
+    proc::ctx_t desktop {};
+    desktop.id = "5";
+    desktop.name = "Retried desktop";
+    proc::proc.get_apps().push_back(std::move(desktop));
+    ASSERT_EQ(proc::proc.execute(5, std::make_shared<rtsp_stream::launch_session_t>()), 0);
+
+    const auto credentials = crypto::gen_creds("Retrying resume client", 2048);
+    const other_client_launch_t pending {credentials};
+    ASSERT_TRUE(pending.paired && pending.inserted && pending.raised);
+
+    const auto client = make_client("retrying-resume", credentials);
+    const auto answer = client->request("GET", "/resume?rikey=00112233445566778899aabbccddeeff&rikeyid=1")->content.string();
+    EXPECT_NE(answer.find("status_code=\"200\""), std::string::npos) << answer;
+    EXPECT_NE(answer.find("<resume>1</resume>"), std::string::npos) << answer;
+    const auto replacement = rtsp_stream::test_support::pending_launch();
+    ASSERT_NE(replacement, nullptr);
+    EXPECT_NE(replacement, pending.launch) << "The retry must replace the client's earlier launch";
+    EXPECT_EQ(replacement->client_cert, credentials.x509);
+    EXPECT_EQ(proc::proc.running(), 5) << "The resumed app must keep running";
+  }
+
+  /**
+   * @brief A launch replaces a pending launch whose client was disabled or unpaired, since that launch cannot stream.
+   */
+  TEST_F(LaunchIdentityTest, LaunchReplacesPendingLaunchOfRevokedClient) {
+    for (const bool unpair : {false, true}) {
+      SCOPED_TRACE(unpair ? "unpaired" : "disabled");
+      const other_client_launch_t pending {crypto::gen_creds("Revoked launch client", 2048)};
+      ASSERT_TRUE(pending.paired && pending.inserted && pending.raised);
+      ASSERT_TRUE(unpair ? nvhttp::unpair_client(pending.uuid) : nvhttp::set_client_enabled(pending.uuid, false));
+      const auto credentials = crypto::gen_creds("Waiting launch client", 2048);
+      ASSERT_FALSE(nvhttp::test_support::add_client("Waiting", credentials.x509, true).empty());
+
+      const auto client = make_client(unpair ? "after-unpair" : "after-disable", credentials);
+      const auto answer = client->request("GET", "/launch?appid=0&rikey=00112233445566778899aabbccddeeff&rikeyid=1&localAudioPlayMode=0")->content.string();
+      EXPECT_NE(answer.find("status_code=\"200\""), std::string::npos) << answer;
+      EXPECT_NE(answer.find("<gamesession>1</gamesession>"), std::string::npos) << answer;
+      const auto replacement = rtsp_stream::test_support::pending_launch();
+      ASSERT_NE(replacement, nullptr);
+      EXPECT_EQ(replacement->client_cert, credentials.x509) << "The enabled client's launch must replace the revoked one";
+      rtsp_stream::launch_session_clear(replacement->id);
+    }
+  }
+
+  /**
+   * @brief A cancel discards the launch that waits for its RTSP handshake, along with every stream and the app.
+   */
+  TEST_F(LaunchIdentityTest, CancelDiscardsPendingLaunch) {
+    const auto pending_credentials = crypto::gen_creds("Cancelled launch client", 2048);
+    ASSERT_FALSE(nvhttp::test_support::add_client("Cancelled", pending_credentials.x509, true).empty());
+    auto pending = std::make_shared<rtsp_stream::launch_session_t>();
+    pending->id = 6160;
+    pending->client_cert = pending_credentials.x509;
+    ASSERT_TRUE(nvhttp::test_support::raise_launch(pending));
+    const auto credentials = crypto::gen_creds("Cancelling client", 2048);
+    ASSERT_FALSE(nvhttp::test_support::add_client("Cancelling", credentials.x509, true).empty());
+
+    const auto client = make_client("cancelling", credentials);
+    const auto answer = client->request("GET", "/cancel")->content.string();
+    EXPECT_NE(answer.find("<cancel>1</cancel>"), std::string::npos) << answer;
+    EXPECT_EQ(rtsp_stream::test_support::pending_launch(), nullptr) << "A cancel must not leave a launch pending";
   }
 
   /**

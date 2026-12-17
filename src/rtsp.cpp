@@ -828,6 +828,10 @@ namespace rtsp_stream {
     return server.session_count();
   }
 
+  void launch_session_discard() {
+    server.discard_pending_launch();
+  }
+
   void terminate_sessions() {
     server.clear(true);
     // The pending launch would stream an app that the caller is stopping along with every stream.

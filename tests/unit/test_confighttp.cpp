@@ -34,6 +34,7 @@
 #include <src/network.h>
 #include <src/nvhttp.h>
 #include <src/process.h>
+#include <src/rtsp.h>
 #include <src/utility.h>
 
 #ifdef SUNSHINE_BUILD_PORTAL
@@ -345,6 +346,7 @@ protected:
     server->resource["^/pairing-test$"]["POST"] = confighttp::savePin;
     server->resource["^/portal-token-reset-test$"]["POST"] = confighttp::resetPortalToken;
     server->resource["^/api/apps$"]["POST"] = confighttp::saveApp;
+    server->resource["^/api/apps/close$"]["POST"] = confighttp::closeApp;
     server->default_resource["GET"] = confighttp::getFallbackPage;
 
     // Start server
@@ -2247,4 +2249,35 @@ TEST_F(ConfigHttpTest, SaveAppOmitsNullOptionalFieldsAndPreservesConfiguredValue
     EXPECT_FALSE(app.at("prep-cmd").at(0).contains("undo"));
     EXPECT_FALSE(app.at("prep-cmd").at(0).contains("elevated"));
   }
+}
+
+/**
+ * @brief Closing the app also discards a launch still waiting for its RTSP handshake.
+ */
+TEST_F(ConfigHttpTest, CloseAppDiscardsPendingLaunch) {
+  ScopedSaveAppAppsFile apps_file("close_app_pending_launch");
+  auto pending = std::make_shared<rtsp_stream::launch_session_t>();
+  pending->id = 7070;
+  ASSERT_TRUE(rtsp_stream::launch_session_raise(pending));
+  const auto cleanup = util::fail_guard([&pending]() {
+    rtsp_stream::launch_session_clear(pending->id);
+  });
+
+  const auto response = client->request("POST", "/api/apps/close", "", authenticated_json_headers());
+  ASSERT_EQ(response->status_code, "200 OK");
+  EXPECT_TRUE(nlohmann::json::parse(response->content.string()).at("status").get<bool>());
+  EXPECT_EQ(rtsp_stream::test_support::pending_launch(), nullptr) << "A closed app's pending launch must not stay pending";
+}
+
+/**
+ * @brief Closing the app with no pending launch succeeds and leaves nothing pending.
+ */
+TEST_F(ConfigHttpTest, CloseAppWithoutPendingLaunch) {
+  ScopedSaveAppAppsFile apps_file("close_app_no_pending_launch");
+  ASSERT_EQ(rtsp_stream::test_support::pending_launch(), nullptr);
+
+  const auto response = client->request("POST", "/api/apps/close", "", authenticated_json_headers());
+  ASSERT_EQ(response->status_code, "200 OK");
+  EXPECT_TRUE(nlohmann::json::parse(response->content.string()).at("status").get<bool>());
+  EXPECT_EQ(rtsp_stream::test_support::pending_launch(), nullptr);
 }

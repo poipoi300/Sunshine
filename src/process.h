@@ -13,6 +13,7 @@
 #endif
 
 // standard includes
+#include <mutex>
 #include <optional>
 #include <unordered_map>
 
@@ -83,6 +84,18 @@ namespace proc {
 
   /**
    * @brief Tracks launched child processes and terminates them during shutdown.
+   *
+   * @details The web UI, GameStream HTTPS, RTSP and stream threads all use the global instance. Two locks guard it:
+   * - The lifecycle lock serializes `execute()` and `terminate()` and stays held while their commands run, so a
+   *   terminate waits for a launch in progress and then undoes it, and undo commands run once.
+   * - The state lock guards the fields the other methods read. It is held only for short reads and writes and is
+   *   the innermost lock: callers may hold rtsp `_session_slots` (session join calls `running()`), and nothing else
+   *   is acquired while it is held.
+   *
+   * The lifecycle lock is only waited for with no other lock held. `running()` merely tries it, because the
+   * session watchdog must not wait on a prep or undo command.
+   *
+   * Moving a proc_t is not synchronized: it is only for setup and tests, while no other thread uses either object.
    */
   class proc_t {
   public:
@@ -113,6 +126,11 @@ namespace proc {
     int execute(int app_id, std::shared_ptr<rtsp_stream::launch_session_t> launch_session);
 
     /**
+     * @brief Report the running application and clean up after one that exited.
+     *
+     * @details Never waits for a launch or terminate in progress. While one runs, an application whose processes a
+     * terminate is still waiting to exit is reported, and one that has not started yet or whose undo commands are
+     * running reports `0`; cleanup and child reaping are left for a later call.
      * @return `_app_id` if a process is running, otherwise returns `0`
      */
     int running();
@@ -120,17 +138,30 @@ namespace proc {
     ~proc_t();
 
     /**
-     * @brief Return the configured applications.
+     * @brief Copy the configured applications.
+     *
+     * @return Application list as configured when the copy was taken.
+     */
+    std::vector<ctx_t> get_apps_snapshot() const;
+#ifdef SUNSHINE_TESTS
+    /**
+     * @brief Return the configured applications (unsynchronized, strictly for unit tests).
      *
      * @return Immutable application list owned by the process manager.
      */
-    const std::vector<ctx_t> &get_apps() const;
+    const std::vector<ctx_t> &get_apps() const {
+      return _apps;
+    }
+
     /**
-     * @brief Return the configured applications.
+     * @brief Return the configured applications (unsynchronized, strictly for unit tests).
      *
      * @return Mutable application list owned by the process manager.
      */
-    std::vector<ctx_t> &get_apps();
+    std::vector<ctx_t> &get_apps() {
+      return _apps;
+    }
+#endif
     /**
      * @brief Get app image.
      *
@@ -146,6 +177,10 @@ namespace proc {
     std::string get_last_run_app_name();
     /**
      * @brief Terminate the launched application process.
+     *
+     * @details Waits for a launch or terminate in progress, including any prep or undo command it is running, then
+     * stops the application and runs its undo commands. A prep command that never exits therefore also holds up
+     * the caller.
      */
     void terminate();
 
@@ -170,6 +205,43 @@ namespace proc {
 #endif
 
   private:
+    /**
+     * @brief Mutex that stays with its object: moving the owner leaves both mutexes in place.
+     */
+    struct unmoved_mutex_t {
+      std::mutex mutex;  ///< The wrapped mutex.
+
+      /**
+       * @brief Create an unlocked mutex.
+       */
+      unmoved_mutex_t() = default;
+
+      /**
+       * @brief Create a fresh unlocked mutex instead of moving one.
+       */
+      unmoved_mutex_t(unmoved_mutex_t &&) noexcept {
+      }
+
+      /**
+       * @brief Keep this mutex instead of moving one.
+       *
+       * @return This mutex wrapper.
+       */
+      unmoved_mutex_t &operator=(unmoved_mutex_t &&) noexcept {
+        return *this;
+      }
+    };
+
+    /**
+     * @brief Stop the application and run its undo commands.
+     *
+     * @details The caller holds the lifecycle lock and not the state lock.
+     */
+    void terminate_locked();
+
+    unmoved_mutex_t _lifecycle_mutex;  ///< Serializes execute() and terminate(); never waited for under another lock.
+    mutable unmoved_mutex_t _state_mutex;  ///< Innermost lock guarding the fields below that other threads read.
+
     int _app_id;
 
     boost::process::v1::environment _env;
@@ -179,6 +251,8 @@ namespace proc {
 
     // If no command associated with _app_id, yet it's still running
     bool placebo {};
+
+    bool _stopping {};  ///< Whether a terminate is waiting for the application's processes to exit.
 
     boost::process::v1::child _process;
     boost::process::v1::group _process_group;

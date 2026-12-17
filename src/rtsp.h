@@ -187,6 +187,14 @@ namespace rtsp_stream {
      * @param session Streaming session to remove.
      */
     void remove_session(const std::shared_ptr<stream::session_t> &session);
+
+    /**
+     * @brief Complete the launch timer for the given launch session.
+     *
+     * @param armed Launch session the timer was armed for.
+     * @param cancelled Complete as a cancelled wait instead of an expiry.
+     */
+    void expire_launch(const std::weak_ptr<launch_session_t> &armed, bool cancelled = false);
   }  // namespace test_support
 #endif
 }  // namespace rtsp_stream

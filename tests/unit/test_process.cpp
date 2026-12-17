@@ -6,11 +6,15 @@
 #include "../tests_common.h"
 
 // standard includes
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <latch>
 #include <optional>
+#include <string>
 #include <system_error>
 #include <thread>
 
@@ -31,6 +35,7 @@
 #include <src/utility.h>
 
 namespace fs = std::filesystem;
+using namespace std::chrono_literals;
 
 namespace proc {
   /**
@@ -169,6 +174,285 @@ TEST(ProcessTest, PrepLaunchErrorsAbortDesktopLaunch) {
 
   EXPECT_EQ(process.execute(42, std::make_shared<rtsp_stream::launch_session_t>()), -1);
   EXPECT_EQ(process.running(), 0);
+}
+
+#ifndef _WIN32
+/**
+ * @brief Run a process manager whose prep and undo commands are shell scripts in a scratch directory.
+ */
+class ProcessLifecycleTest: public BaseTest {  // NOSONAR(cpp:S3656): protected members are intentional for test fixture subclassing
+protected:
+  void SetUp() override {
+    BaseTest::SetUp();
+    auto pattern = (fs::temp_directory_path() / "sunshine-process-XXXXXX").string();
+    ASSERT_NE(mkdtemp(pattern.data()), nullptr);
+    dir = pattern;
+  }
+
+  void TearDown() override {
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    BaseTest::TearDown();
+  }
+
+  /**
+   * @brief Write an executable shell script into the scratch directory.
+   *
+   * @param name File name of the script.
+   * @param body Shell commands run by the script, in the scratch directory.
+   * @return Absolute path of the script, usable as a command line.
+   */
+  std::string script(const std::string &name, const std::string &body) const {
+    const auto path = dir / name;
+    std::ofstream {path} << "#!/bin/sh\ncd '" << dir.string() << "' || exit 1\n"
+                         << body << '\n';
+    fs::permissions(path, fs::perms::owner_all);
+    return path.string();
+  }
+
+  /**
+   * @brief Shell commands that wait, for at most ten seconds, until a file exists.
+   *
+   * @param name File name in the scratch directory.
+   * @return Shell commands for a script body.
+   */
+  static std::string wait_for_file_command(const std::string &name) {
+    return std::format("i=0; while [ ! -e {0} ] && [ $i -lt 1000 ]; do sleep 0.01; i=$((i + 1)); done", name);
+  }
+
+  /**
+   * @brief Wait until a file in the scratch directory exists.
+   *
+   * @param name File name in the scratch directory.
+   * @return `true` when the file appeared within ten seconds.
+   */
+  bool wait_for_file(const std::string &name) const {
+    const auto deadline = std::chrono::steady_clock::now() + 10s;
+    while (!fs::exists(dir / name)) {
+      if (std::chrono::steady_clock::now() > deadline) {
+        return false;
+      }
+      std::this_thread::sleep_for(10ms);
+    }
+    return true;
+  }
+
+  /**
+   * @brief Create a file in the scratch directory.
+   *
+   * @param name File name in the scratch directory.
+   */
+  void touch(const std::string &name) const {
+    std::ofstream {dir / name};
+  }
+
+  /**
+   * @brief Count the lines of a file in the scratch directory.
+   *
+   * @param name File name in the scratch directory.
+   * @return Number of lines, or zero when the file does not exist.
+   */
+  std::size_t lines(const std::string &name) const {
+    std::ifstream file {dir / name};
+    std::size_t count = 0;
+    for (std::string line; std::getline(file, line);) {
+      ++count;
+    }
+    return count;
+  }
+
+  /**
+   * @brief Build a process manager with one application, ID 7, that has one prep command.
+   *
+   * @param do_cmd Prep command run on launch.
+   * @param undo_cmd Undo command run on terminate.
+   * @param cmd Application command, or empty for a Desktop-style application.
+   * @param detached Detached command spawned on launch, or empty for none.
+   * @return Process manager owning the application.
+   */
+  proc::proc_t make_process(const std::string &do_cmd, const std::string &undo_cmd, const std::string &cmd = {}, const std::string &detached = {}) const {
+    return proc::proc_t {boost::this_process::environment(), {make_app(do_cmd, undo_cmd, cmd, detached)}};
+  }
+
+  /**
+   * @brief Build the application, ID 7, that `make_process` manages.
+   *
+   * @param do_cmd Prep command run on launch.
+   * @param undo_cmd Undo command run on terminate.
+   * @param cmd Application command, or empty for a Desktop-style application.
+   * @param detached Detached command spawned on launch, or empty for none.
+   * @return Application context.
+   */
+  proc::ctx_t make_app(const std::string &do_cmd, const std::string &undo_cmd, const std::string &cmd = {}, const std::string &detached = {}) const {
+    proc::ctx_t app {};
+    app.id = "7";
+    app.name = "Lifecycle";
+    app.cmd = cmd;
+    if (!detached.empty()) {
+      app.detached.push_back(detached);
+    }
+    app.working_dir = dir.string();
+    app.prep_cmds.emplace_back(std::string {do_cmd}, std::string {undo_cmd}, false);
+    return app;
+  }
+
+  fs::path dir;  ///< Scratch directory holding the scripts and the files they write.
+};
+
+/**
+ * @brief Two terminates issued together stop the application and run its undo command once.
+ */
+TEST_F(ProcessLifecycleTest, ConcurrentTerminateRunsUndoOnce) {
+  auto process = make_process(script("do.sh", "exit 0"), script("undo.sh", "echo undo >> undo.log\nsleep 1"));
+  ASSERT_EQ(process.execute(7, std::make_shared<rtsp_stream::launch_session_t>()), 0);
+  ASSERT_EQ(process.running(), 7);
+
+  // Two admin actions, such as closing the app and disabling its client, stop the app at the same time.
+  std::latch start {2};
+  const auto stop = [&]() {
+    start.arrive_and_wait();
+    process.terminate();
+  };
+  std::jthread first {stop};
+  std::jthread second {stop};
+  first.join();
+  second.join();
+
+  EXPECT_EQ(lines("undo.log"), 1u);
+  EXPECT_EQ(process.running(), 0);
+}
+
+/**
+ * @brief A terminate issued while a launch runs its prep commands waits for the launch and then undoes it.
+ */
+TEST_F(ProcessLifecycleTest, TerminateWaitsForLaunchInProgress) {
+  auto process = make_process(script("do.sh", "touch started\n" + wait_for_file_command("release")), script("undo.sh", "echo undo >> undo.log"));
+  int launch_result = -1;
+  std::atomic_bool terminated {false};
+  std::jthread launch;
+  std::jthread stop;
+  // Release the prep command, wait for both threads and stop the app before returning, even after a failed assertion.
+  const auto cleanup = util::fail_guard([&]() {
+    touch("release");
+    if (launch.joinable()) {
+      launch.join();
+    }
+    if (stop.joinable()) {
+      stop.join();
+    }
+    process.terminate();
+  });
+  launch = std::jthread {[&]() {
+    launch_result = process.execute(7, std::make_shared<rtsp_stream::launch_session_t>());
+  }};
+  ASSERT_TRUE(wait_for_file("started"));
+
+  stop = std::jthread {[&]() {
+    process.terminate();
+    terminated = true;
+  }};
+  std::this_thread::sleep_for(300ms);
+  EXPECT_FALSE(terminated) << "terminate() must wait for the launch in progress";
+
+  touch("release");
+  launch.join();
+  stop.join();
+  EXPECT_EQ(launch_result, 0);
+  EXPECT_EQ(lines("undo.log"), 1u) << "The launch that terminate() waited for must be undone";
+  EXPECT_EQ(process.running(), 0);
+}
+
+/**
+ * @brief Status queries return while a terminate waits for its undo command.
+ */
+TEST_F(ProcessLifecycleTest, RunningDoesNotWaitForTerminate) {
+  auto process = make_process(script("do.sh", "exit 0"), script("undo.sh", "touch undoing\n" + wait_for_file_command("release")));
+  ASSERT_EQ(process.execute(7, std::make_shared<rtsp_stream::launch_session_t>()), 0);
+  std::jthread stop;
+  // Release the undo command and wait for the terminate before returning, even after a failed assertion.
+  const auto cleanup = util::fail_guard([&]() {
+    touch("release");
+    if (stop.joinable()) {
+      stop.join();
+    }
+  });
+  stop = std::jthread {[&process]() {
+    process.terminate();
+  }};
+  ASSERT_TRUE(wait_for_file("undoing"));
+
+  // Session teardown polls running() under a hang watchdog, so it must not wait for undo commands.
+  const auto start = std::chrono::steady_clock::now();
+  EXPECT_EQ(process.running(), 0);
+  EXPECT_EQ(process.get_last_run_app_name(), "Lifecycle");
+  EXPECT_LT(std::chrono::steady_clock::now() - start, 1s);
+}
+
+/**
+ * @brief While a terminate waits for the application to exit, the application is still reported as running.
+ *
+ * GameStream refuses a new launch while an application runs, so this keeps a launch from setting up the display
+ * before the old application's terminate reverts it.
+ */
+TEST_F(ProcessLifecycleTest, RunningReportsAppDuringGracefulExit) {
+  // The application ignores the graceful exit request, so the terminate waits the full exit timeout.
+  auto app = make_app(script("do.sh", "exit 0"), {}, script("app.sh", "trap '' TERM\ntouch alive\nsleep 30"));
+  app.wait_all = true;
+  app.exit_timeout = 3s;
+  proc::proc_t process {boost::this_process::environment(), {std::move(app)}};
+  ASSERT_EQ(process.execute(7, std::make_shared<rtsp_stream::launch_session_t>()), 0);
+  std::jthread stop;
+  const auto cleanup = util::fail_guard([&]() {
+    if (stop.joinable()) {
+      stop.join();
+    }
+    process.terminate();
+  });
+  ASSERT_TRUE(wait_for_file("alive"));
+
+  stop = std::jthread {[&process]() {
+    process.terminate();
+  }};
+  std::this_thread::sleep_for(1s);
+  const auto start = std::chrono::steady_clock::now();
+  EXPECT_EQ(process.running(), 7);
+  EXPECT_LT(std::chrono::steady_clock::now() - start, 1s);
+
+  stop.join();
+  EXPECT_EQ(process.running(), 0);
+}
+
+/**
+ * @brief An application that exited is cleaned up, with its undo command, by the next status query.
+ */
+TEST_F(ProcessLifecycleTest, RunningCleansUpExitedApp) {
+  auto process = make_process(script("do.sh", "exit 0"), script("undo.sh", "echo undo >> undo.log"), script("app.sh", "exit 3"), script("detached.sh", "touch detached"));
+  ASSERT_EQ(process.execute(7, std::make_shared<rtsp_stream::launch_session_t>()), 0);
+  EXPECT_TRUE(wait_for_file("detached"));
+
+  const auto deadline = std::chrono::steady_clock::now() + 10s;
+  while (process.running() != 0 && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(10ms);
+  }
+  EXPECT_EQ(process.running(), 0);
+  EXPECT_EQ(lines("undo.log"), 1u);
+  process.terminate();
+  EXPECT_EQ(lines("undo.log"), 1u);
+}
+
+#endif
+
+/**
+ * @brief The application list snapshot is a copy of the configured applications.
+ */
+TEST(ProcessTest, SnapshotCopiesConfiguredApps) {
+  proc::ctx_t app {};
+  app.id = "7";
+  app.name = "Snapshot";
+  const proc::proc_t process {boost::this_process::environment(), {std::move(app)}};
+  const auto apps = process.get_apps_snapshot();
+  ASSERT_EQ(apps.size(), 1u);
+  EXPECT_EQ(apps[0].name, "Snapshot");
 }
 
 #ifdef _WIN32

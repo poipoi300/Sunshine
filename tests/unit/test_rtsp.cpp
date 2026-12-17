@@ -12,10 +12,13 @@
 
 // standard includes
 #include <array>
+#include <atomic>
 #include <filesystem>
 #include <format>
+#include <memory>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -100,6 +103,82 @@ TEST(RtspSessionAuthorizationTest, InsertRequiresEnabledClient) {
   EXPECT_EQ(rtsp_stream::session_count(), 1);
   rtsp_stream::test_support::remove_session(session);
   EXPECT_EQ(rtsp_stream::session_count(), 0);
+}
+
+/**
+ * @brief A launch timer completion discards only the launch session it was armed for.
+ */
+TEST(RtspLaunchTimerTest, ExpiryDiscardsOnlyTheSessionItWasArmedFor) {
+  auto cleared = std::make_shared<rtsp_stream::launch_session_t>();
+  cleared->id = 101;
+  rtsp_stream::launch_session_raise(cleared);
+  ASSERT_EQ(rtsp_stream::test_support::pending_launch(), cleared);
+  rtsp_stream::launch_session_clear(cleared->id);
+  ASSERT_EQ(rtsp_stream::test_support::pending_launch(), nullptr);
+
+  auto next = std::make_shared<rtsp_stream::launch_session_t>();
+  next->id = 102;
+  rtsp_stream::launch_session_raise(next);
+  const auto cleanup = util::fail_guard([&next]() {
+    rtsp_stream::launch_session_clear(next->id);
+  });
+
+  // The cleared session's timer completed before its cancellation could take effect.
+  rtsp_stream::test_support::expire_launch(cleared);
+  EXPECT_EQ(rtsp_stream::test_support::pending_launch(), next);
+  rtsp_stream::test_support::expire_launch(std::weak_ptr<rtsp_stream::launch_session_t> {});
+  EXPECT_EQ(rtsp_stream::test_support::pending_launch(), next);
+  rtsp_stream::test_support::expire_launch(next, true);
+  EXPECT_EQ(rtsp_stream::test_support::pending_launch(), next);
+
+#ifdef __linux__
+  next->direct_usb_video = std::make_shared<usb_stream_tunnel::video_channel>();
+#endif
+  rtsp_stream::test_support::expire_launch(next);
+  EXPECT_EQ(rtsp_stream::test_support::pending_launch(), nullptr);
+#ifdef __linux__
+  EXPECT_FALSE(next->direct_usb_video->active()) << "An expired launch releases its direct USB video channel";
+#endif
+}
+
+/**
+ * @brief Launches raised on one thread and cleared on another leave no launch pending.
+ *
+ * GameStream raises launches on its HTTPS thread while stream control threads clear them; a ThreadSanitizer build
+ * checks that the launch timer is not used from both at once. After arming the timer, the raiser waits on a relaxed
+ * counter rather than polling the launch event, so, like the HTTPS thread, it releases no lock that would order its
+ * timer use before the clearer's cancel. In builds without ThreadSanitizer this only checks the launch bookkeeping.
+ */
+TEST(RtspLaunchTimerTest, RaiseAndClearFromSeparateThreads) {
+  constexpr uint32_t launches = 200;
+  std::atomic_uint32_t cleared {0};
+  std::jthread raiser {[&cleared]() {
+    for (uint32_t id = 1; id <= launches; ++id) {
+      auto launch_session = std::make_shared<rtsp_stream::launch_session_t>();
+      launch_session->id = 1000 + id;
+      rtsp_stream::launch_session_raise(std::move(launch_session));
+      while (cleared.load(std::memory_order_relaxed) < id) {
+        std::this_thread::yield();
+      }
+      while (rtsp_stream::test_support::pending_launch()) {
+        std::this_thread::yield();
+      }
+    }
+  }};
+  std::jthread clearer {[&cleared]() {
+    for (uint32_t count = 0; count < launches;) {
+      if (const auto pending = rtsp_stream::test_support::pending_launch()) {
+        rtsp_stream::launch_session_clear(pending->id);
+        cleared.store(++count, std::memory_order_relaxed);
+      } else {
+        std::this_thread::yield();
+      }
+    }
+  }};
+  raiser.join();
+  clearer.join();
+
+  EXPECT_EQ(rtsp_stream::test_support::pending_launch(), nullptr);
 }
 
 /**

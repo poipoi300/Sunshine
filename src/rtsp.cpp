@@ -14,6 +14,8 @@ extern "C" {
 #include <array>
 #include <cctype>
 #include <format>
+#include <memory>
+#include <mutex>
 #include <set>
 #include <unordered_map>
 #include <utility>
@@ -565,6 +567,8 @@ namespace rtsp_stream {
      * @param launch_session Streaming session information.
      */
     void session_raise(std::shared_ptr<launch_session_t> launch_session) {
+      std::lock_guard lock {_launch_mutex};
+
       // If a launch event is still pending, don't overwrite it.
       if (launch_event.view(0s)) {
 #ifdef __linux__
@@ -576,23 +580,42 @@ namespace rtsp_stream {
       }
 
       // Raise the new launch session to prepare for the RTSP handshake
+      std::weak_ptr<launch_session_t> armed {launch_session};
       launch_event.raise(std::move(launch_session));
 
       // Arm the timer to expire this launch session if the client times out
       raised_timer.expires_after(config::stream.ping_timeout);
-      raised_timer.async_wait([this](const boost::system::error_code &ec) {
-        if (!ec) {
-          auto discarded = launch_event.pop(0s);
-          if (discarded) {
-#ifdef __linux__
-            if (discarded->direct_usb_video) {
-              discarded->direct_usb_video->close();
-            }
-#endif
-            BOOST_LOG(debug) << "Event timeout: "sv << discarded->unique_id;
-          }
-        }
+      raised_timer.async_wait([this, armed = std::move(armed)](const boost::system::error_code &ec) {
+        expire_launch(armed, ec);
       });
+    }
+
+    /**
+     * @brief Discard a pending launch session whose client did not start its RTSP handshake in time.
+     * @details Runs on the RTSP thread when the launch timer completes. A completion already queued when
+     * `session_clear` cancelled the timer must not discard a session raised after that clear, so only the session
+     * the timer was armed for is discarded.
+     * @param armed The launch session the timer was armed for.
+     * @param ec Timer completion status; cancelled timers discard nothing.
+     */
+    void expire_launch(const std::weak_ptr<launch_session_t> &armed, const boost::system::error_code &ec) {
+      if (ec) {
+        return;
+      }
+
+      std::lock_guard lock {_launch_mutex};
+      const auto pending = armed.lock();
+      if (!pending || launch_event.view(0s) != pending) {
+        return;
+      }
+
+      auto discarded = launch_event.pop(0s);
+#ifdef __linux__
+      if (discarded->direct_usb_video) {
+        discarded->direct_usb_video->close();
+      }
+#endif
+      BOOST_LOG(debug) << "Event timeout: "sv << discarded->unique_id;
     }
 
     /**
@@ -600,6 +623,8 @@ namespace rtsp_stream {
      * @param launch_session_id The ID of the session to clear.
      */
     void session_clear(uint32_t launch_session_id) {
+      std::lock_guard lock {_launch_mutex};
+
       // We currently only support a single pending RTSP session,
       // so the ID should always match the one for that session.
       auto launch_session = launch_event.view(0s);
@@ -608,7 +633,7 @@ namespace rtsp_stream {
           BOOST_LOG(error) << "Attempted to clear unexpected session: "sv << launch_session_id << " vs "sv << launch_session->id;
         } else {
           raised_timer.cancel();
-          launch_event.pop();
+          launch_event.pop(0s);
         }
       }
     }
@@ -719,9 +744,17 @@ namespace rtsp_stream {
 
     sync_util::sync_t<std::set<std::shared_ptr<stream::session_t>>> _session_slots;
 
+    /**
+     * @brief Serializes raising, clearing and expiring the pending launch session, including `raised_timer`.
+     * @details Lock order: rtsp `_session_slots`, then nvhttp `client_auth_mutex` (held while raising), then this
+     * mutex; the stream control server's `_sessions` lock is also taken before it. While it is held, only the
+     * launch event and the session's direct USB video channel are used, so no other lock is taken after it.
+     */
+    std::mutex _launch_mutex;
+
     boost::asio::io_context io_context;
     tcp::acceptor acceptor {io_context};
-    boost::asio::steady_timer raised_timer {io_context};
+    boost::asio::steady_timer raised_timer {io_context};  ///< Expires the pending launch session; used under `_launch_mutex`.
 
     std::shared_ptr<socket_t> next_socket;
   };
@@ -771,6 +804,10 @@ namespace rtsp_stream {
 
     void remove_session(const std::shared_ptr<stream::session_t> &session) {
       server.remove(session);
+    }
+
+    void expire_launch(const std::weak_ptr<launch_session_t> &armed, bool cancelled) {
+      server.expire_launch(armed, cancelled ? boost::asio::error::operation_aborted : boost::system::error_code {});
     }
   }  // namespace test_support
 #endif

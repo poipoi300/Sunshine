@@ -7,6 +7,7 @@
 #include "../tests_common.h"
 
 // standard includes
+#include <array>
 #include <chrono>
 #include <filesystem>
 #include <format>
@@ -20,6 +21,7 @@
 #include <vector>
 
 // lib includes
+#include <boost/asio/ssl.hpp>
 #include <Simple-Web-Server/client_https.hpp>
 
 #ifdef _WIN32
@@ -188,8 +190,7 @@ namespace {
 
     ASSERT_TRUE(nvhttp::set_client_enabled(first_uuid, false));
     {
-      // A new handshake from the disabled client is refused before any request handler runs. Leaving the scope closes
-      // that connection, which lets the server finish its TLS shutdown before it serves the next request.
+      // A new handshake from the disabled client is refused before any request handler runs.
       const auto reconnect = make_client("first-reconnect", first);
       const auto unauthorized = reconnect->request("GET", prep_path)->content.string();
       EXPECT_NE(unauthorized.find("status_code=\"401\""), std::string::npos) << unauthorized;
@@ -235,13 +236,121 @@ namespace {
       SCOPED_TRACE(path);
       ASSERT_TRUE(nvhttp::set_client_enabled(uuid, true));
       // Routes close their connection after responding, so each route gets its own connection, established while the
-      // client is enabled and closed before the next iteration.
+      // client is enabled.
       const auto client = make_client("route", credentials);
       ASSERT_EQ(client->request("GET", prep_path)->content.string(), "Route\n" + credentials.x509);
       ASSERT_TRUE(nvhttp::set_client_enabled(uuid, false));
       const auto denied = client->request("GET", std::string {path})->content.string();
       EXPECT_NE(denied.find("status_code=\"401\""), std::string::npos) << denied;
     }
+  }
+
+  /**
+   * @brief Raw TLS client that requests `/serverinfo` and then leaves the connection to the test.
+   */
+  struct serverinfo_tls_client_t {
+    /**
+     * @brief Connect with the given client certificate and read one `/serverinfo` response.
+     *
+     * @param port Loopback port of the HTTPS server.
+     * @param credentials Client certificate and key presented during the handshake.
+     */
+    serverinfo_tls_client_t(unsigned short port, const crypto::creds_t &credentials):
+        tls {make_context(credentials)} {
+      stream.lowest_layer().connect(tcp::endpoint {boost::asio::ip::address_v4::loopback(), port});
+      stream.handshake(boost::asio::ssl::stream_base::client);
+      boost::asio::write(stream, boost::asio::buffer(std::string_view {"GET /serverinfo HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"}));
+      boost::asio::read_until(stream, boost::asio::dynamic_buffer(response), "</root>");
+    }
+
+    /**
+     * @brief Create a client TLS context presenting the given certificate.
+     *
+     * @param credentials Client certificate and key.
+     * @return Client TLS context.
+     */
+    static boost::asio::ssl::context make_context(const crypto::creds_t &credentials) {
+      boost::asio::ssl::context context {boost::asio::ssl::context::tls_client};
+      context.use_certificate(boost::asio::buffer(credentials.x509), boost::asio::ssl::context::pem);
+      context.use_private_key(boost::asio::buffer(credentials.pkey), boost::asio::ssl::context::pem);
+      return context;
+    }
+
+    /**
+     * @brief Read TLS records until the stream ends.
+     *
+     * @return `boost::asio::error::eof` when the server's close_notify arrived, otherwise the error that ended the read.
+     */
+    boost::system::error_code read_until_tls_close() {
+      boost::system::error_code ec;
+      boost::asio::read(stream, boost::asio::dynamic_buffer(response), ec);
+      return ec;
+    }
+
+    /**
+     * @brief Wait until the server closes the TCP connection.
+     *
+     * @return Error that ended the raw socket read, `boost::asio::error::eof` for an orderly close.
+     */
+    boost::system::error_code wait_for_tcp_close() {
+      std::array<char, 64> discard {};
+      boost::system::error_code ec;
+      while (!ec) {
+        stream.next_layer().read_some(boost::asio::buffer(discard), ec);
+      }
+      return ec;
+    }
+
+    boost::asio::io_context io;  ///< I/O context for the blocking client socket.
+    boost::asio::ssl::context tls;  ///< Client TLS context presenting the client certificate.
+    boost::asio::ssl::stream<tcp::socket> stream {io, tls};  ///< TLS connection to the server.
+    std::string response;  ///< Bytes received over TLS.
+  };
+
+  /**
+   * @brief A peer that never answers the server's close_notify still gets it and does not hold up other clients.
+   */
+  TEST_F(LaunchIdentityTest, ClosingConnectionDoesNotWaitForSilentPeer) {
+    const auto idle_credentials = crypto::gen_creds("Idle client", 2048);
+    ASSERT_FALSE(nvhttp::test_support::add_client("Idle", idle_credentials.x509, true).empty());
+    const auto other = crypto::gen_creds("Other client", 2048);
+    ASSERT_FALSE(nvhttp::test_support::add_client("Other", other.x509, true).empty());
+
+    // The server closes the connection after /serverinfo; this client neither answers nor closes its socket.
+    serverinfo_tls_client_t idle {port, idle_credentials};
+    // The server starts its shutdown timer when it closes the connection, right after sending this response.
+    const auto closed = std::chrono::steady_clock::now();
+    ASSERT_NE(idle.response.find("status_code=\"200\""), std::string::npos) << idle.response;
+
+    const auto client = make_client("other", other);
+    EXPECT_EQ(client->request("GET", prep_path)->content.string(), "Other\n" + other.x509);
+
+    // Asio reports a received close_notify as a clean end of stream.
+    EXPECT_EQ(idle.read_until_tls_close(), boost::asio::error::eof);
+    // The server keeps waiting for the peer's close_notify until its shutdown timeout, then closes the socket.
+    EXPECT_EQ(idle.wait_for_tcp_close(), boost::asio::error::eof);
+    const auto elapsed = std::chrono::steady_clock::now() - closed;
+    EXPECT_GT(elapsed, nvhttp::SunshineHTTPS::shutdown_timeout - 1s);
+    EXPECT_LT(elapsed, nvhttp::SunshineHTTPS::shutdown_timeout + 3s);
+  }
+
+  /**
+   * @brief A peer that answers the server's close_notify has its connection closed without waiting for the timeout.
+   */
+  TEST_F(LaunchIdentityTest, ClosingConnectionFinishesWhenPeerAnswers) {
+    const auto credentials = crypto::gen_creds("Answering client", 2048);
+    ASSERT_FALSE(nvhttp::test_support::add_client("Answering", credentials.x509, true).empty());
+
+    serverinfo_tls_client_t peer {port, credentials};
+    ASSERT_NE(peer.response.find("status_code=\"200\""), std::string::npos) << peer.response;
+    EXPECT_EQ(peer.read_until_tls_close(), boost::asio::error::eof);
+
+    boost::system::error_code shutdown_error;
+    peer.stream.shutdown(shutdown_error);
+    EXPECT_FALSE(shutdown_error) << shutdown_error.message();
+    const auto start = std::chrono::steady_clock::now();
+    EXPECT_EQ(peer.wait_for_tcp_close(), boost::asio::error::eof);
+    EXPECT_LT(std::chrono::steady_clock::now() - start, nvhttp::SunshineHTTPS::shutdown_timeout - 2s);
   }
 
   /**
@@ -277,7 +386,7 @@ namespace {
     const auto first_uuid = nvhttp::test_support::add_client("First", first.x509, true);
     ASSERT_FALSE(first_uuid.empty());
     ASSERT_FALSE(nvhttp::test_support::add_client("Second", second.x509, true).empty());
-    auto client_a = make_client("first", first);
+    const auto client_a = make_client("first", first);
     const auto client_b = make_client("second", second);
 
     ASSERT_EQ(client_a->request("GET", prep_path)->content.string(), "First\n" + first.x509);
@@ -290,8 +399,6 @@ namespace {
     const SimpleWeb::CaseInsensitiveMultimap headers {{std::string {usb_stream_tunnel::video_launch_header}, token}};
     const auto refused = client_a->request("GET", prep_path, {}, headers)->content.string();
     EXPECT_NE(refused.find("status_code=\"401\""), std::string::npos) << refused;
-    // The refusal closes that connection; close the client too so the server finishes its TLS shutdown.
-    client_a.reset();
     EXPECT_FALSE(channel->claimed.load());
     EXPECT_EQ(client_b->request("GET", prep_path, {}, headers)->content.string(), "Second\n" + second.x509);
     EXPECT_TRUE(channel->claimed.load());
@@ -477,7 +584,6 @@ namespace {
         server->io_service->run();
       }};
       auto stop_io = util::fail_guard([&]() {
-        // The server waits for its peer during TLS shutdown. Close the client before joining.
         client.stop();
         server->io_service->stop();
       });

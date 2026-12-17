@@ -18,6 +18,8 @@
 #include <vector>
 
 // lib includes
+#include <boost/asio/post.hpp>
+#include <boost/asio/steady_timer.hpp>
 #include <boost/property_tree/ptree.hpp>
 #include <nlohmann/json.hpp>
 #include <Simple-Web-Server/server_https.hpp>
@@ -108,10 +110,37 @@ namespace nvhttp {
         SimpleWeb::HTTPS(io_context, ctx) {
     }
 
+    /**
+     * @brief Longest time a closed connection waits for the peer to finish the TLS shutdown.
+     */
+    static constexpr std::chrono::seconds shutdown_timeout {5};
+
+    /**
+     * @brief Shut the TLS connection down gracefully without holding up the server's I/O thread.
+     * @details The connection moves into an asynchronous TLS shutdown on its own executor. Like the blocking shutdown it
+     * replaces, it sends close_notify and reads the peer's input until the peer's close_notify or end of stream, but a
+     * peer that never answers is cut off after `shutdown_timeout` instead of stalling every client on the server's
+     * single I/O thread.
+     */
     virtual ~SunshineHTTPS() {
-      // Gracefully shutdown the TLS connection
-      SimpleWeb::error_code ec;
-      shutdown(ec);
+      try {
+        auto stream = std::make_shared<SimpleWeb::HTTPS>(std::move(static_cast<SimpleWeb::HTTPS &>(*this)));
+        auto executor = stream->get_executor();
+        boost::asio::post(executor, [stream = std::move(stream)]() {
+          auto timer = std::make_shared<boost::asio::steady_timer>(stream->get_executor(), shutdown_timeout);
+          timer->async_wait([stream](const SimpleWeb::error_code &ec) {
+            if (!ec) {
+              SimpleWeb::error_code ignored;
+              stream->lowest_layer().close(ignored);
+            }
+          });
+          stream->async_shutdown([stream, timer](const SimpleWeb::error_code &) {
+            timer->cancel();
+          });
+        });
+      } catch (...) {
+        // Without memory for the asynchronous shutdown, the socket closes without one when its stream is destroyed.
+      }
     }
 
   private:

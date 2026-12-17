@@ -440,6 +440,52 @@ TEST_F(ProcessLifecycleTest, RunningCleansUpExitedApp) {
   EXPECT_EQ(lines("undo.log"), 1u);
 }
 
+/**
+ * @brief An auto-detach application that fails right after launch, with wait-all on, is cleaned up rather than kept.
+ *
+ * Only an application that exits with code 0 within five seconds counts as detached, so the exit code must survive the
+ * process group check reaping the application.
+ */
+TEST_F(ProcessLifecycleTest, QuickFailureIsNotTreatedAsDetached) {
+  auto app = make_app(script("do.sh", "exit 0"), script("undo.sh", "echo undo >> undo.log"), script("app.sh", "exit 3"));
+  app.auto_detach = true;
+  app.wait_all = true;
+  proc::proc_t process {boost::this_process::environment(), {std::move(app)}};
+  ASSERT_EQ(process.execute(7, std::make_shared<rtsp_stream::launch_session_t>()), 0);
+  const auto cleanup = util::fail_guard([&process]() {
+    process.terminate();
+  });
+
+  const auto deadline = std::chrono::steady_clock::now() + 10s;
+  while (process.running() != 0 && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(10ms);
+  }
+  EXPECT_EQ(process.running(), 0) << "A failed application must not be kept as a detached command";
+  EXPECT_EQ(lines("undo.log"), 1u);
+}
+
+/**
+ * @brief An auto-detach application that exits successfully right after launch, with wait-all on, is kept as detached.
+ */
+TEST_F(ProcessLifecycleTest, QuickSuccessIsTreatedAsDetached) {
+  auto app = make_app(script("do.sh", "exit 0"), script("undo.sh", "echo undo >> undo.log"), script("app.sh", "touch exited\nexit 0"));
+  app.auto_detach = true;
+  app.wait_all = true;
+  proc::proc_t process {boost::this_process::environment(), {std::move(app)}};
+  ASSERT_EQ(process.execute(7, std::make_shared<rtsp_stream::launch_session_t>()), 0);
+  const auto cleanup = util::fail_guard([&process]() {
+    process.terminate();
+  });
+
+  ASSERT_TRUE(wait_for_file("exited"));
+
+  const auto deadline = std::chrono::steady_clock::now() + 1500ms;
+  while (std::chrono::steady_clock::now() < deadline) {
+    ASSERT_EQ(process.running(), 7) << "A detached application stays reported until it is closed";
+    std::this_thread::sleep_for(10ms);
+  }
+  EXPECT_EQ(lines("undo.log"), 0u);
+}
 #endif
 
 /**

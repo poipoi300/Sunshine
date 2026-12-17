@@ -1330,7 +1330,7 @@ namespace confighttp {
   }
 
   /**
-   * @brief Close the currently running application.
+   * @brief Close the currently running application and discard a launch still waiting for its client.
    * @param response The HTTP response object.
    * @param request The HTTP request object.
    *
@@ -1348,6 +1348,9 @@ namespace confighttp {
 
     print_req(request);
 
+    // A launch still waiting for its client would stream after the app it started is gone, and it would refuse other
+    // clients' launches until it expires. Discard it before terminating, as /cancel does.
+    rtsp_stream::launch_session_discard();
     proc::proc.terminate();
 
     nlohmann::json output_tree;

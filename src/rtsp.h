@@ -165,6 +165,12 @@ namespace rtsp_stream {
   int session_count();
 
   /**
+   * @brief Discard the launch session waiting for its RTSP handshake, if any.
+   * @details Cancels its launch timer and closes its direct USB video channel.
+   */
+  void launch_session_discard();
+
+  /**
    * @brief Terminates all running streaming sessions and discards the pending launch session.
    */
   void terminate_sessions();

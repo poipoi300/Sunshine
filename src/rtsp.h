@@ -22,6 +22,12 @@ namespace usb_stream_tunnel {
 }  // namespace usb_stream_tunnel
 #endif
 
+#ifdef SUNSHINE_TESTS
+namespace stream {
+  struct session_t;
+}  // namespace stream
+#endif
+
 namespace rtsp_stream {
   /**
    * @brief Describe the codecs advertised by a host, independently of client identity.
@@ -154,4 +160,33 @@ namespace rtsp_stream {
    * @brief Runs the RTSP server loop.
    */
   void start();
+
+#ifdef SUNSHINE_TESTS
+  /**
+   * @brief Test access to the RTSP server's launch and session state.
+   */
+  namespace test_support {
+    /**
+     * @brief Get the launch session waiting for its RTSP handshake.
+     *
+     * @return Pending launch session, or `nullptr` when none is raised.
+     */
+    std::shared_ptr<launch_session_t> pending_launch();
+
+    /**
+     * @brief Insert a streaming session through the production authorization check.
+     *
+     * @param session Streaming session to insert.
+     * @return `true` when inserted; `false` when the session's client is no longer enabled.
+     */
+    bool insert_session(const std::shared_ptr<stream::session_t> &session);
+
+    /**
+     * @brief Remove a streaming session inserted by a test.
+     *
+     * @param session Streaming session to remove.
+     */
+    void remove_session(const std::shared_ptr<stream::session_t> &session);
+  }  // namespace test_support
+#endif
 }  // namespace rtsp_stream

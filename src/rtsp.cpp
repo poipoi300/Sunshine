@@ -676,13 +676,20 @@ namespace rtsp_stream {
     }
 
     /**
-     * @brief Inserts the provided session into the set of sessions.
-     * @param session The session to insert.
+     * @brief Insert a session whose client is still an enabled paired client.
+     * @details The check holds the session lock, and disabling a client changes its record before
+     * `clear_by_cert` takes that lock, so the session is either refused here or stopped by `clear_by_cert`.
+     * @param session The started session to insert.
+     * @return `true` when inserted; `false` when the session's client is no longer enabled.
      */
-    void insert(const std::shared_ptr<stream::session_t> &session) {
+    bool insert(const std::shared_ptr<stream::session_t> &session) {
       auto lg = _session_slots.lock();
+      if (!nvhttp::is_enabled_client(stream::session::client_cert(*session))) {
+        return false;
+      }
       _session_slots->emplace(session);
       BOOST_LOG(info) << "New streaming session started [active sessions: "sv << _session_slots->size() << ']';
+      return true;
     }
 
     /**
@@ -751,6 +758,22 @@ namespace rtsp_stream {
     server.clear_by_cert(cert);
     input::terminate_gamepads(cert);
   }
+
+#ifdef SUNSHINE_TESTS
+  namespace test_support {
+    std::shared_ptr<launch_session_t> pending_launch() {
+      return server.launch_event.view(0s);
+    }
+
+    bool insert_session(const std::shared_ptr<stream::session_t> &session) {
+      return server.insert(session);
+    }
+
+    void remove_session(const std::shared_ptr<stream::session_t> &session) {
+      server.remove(session);
+    }
+  }  // namespace test_support
+#endif
 
   /**
    * @brief Send the serialized response over the active socket.
@@ -1352,6 +1375,12 @@ namespace rtsp_stream {
       return;
     }
 
+    // The client may have been disabled or unpaired since its launch was raised.
+    if (!nvhttp::is_enabled_client(session.client_cert)) {
+      respond(sock, session, &option, 403, "Forbidden", req->sequenceNumber, {});
+      return;
+    }
+
 #ifdef __linux__
     // A second stream on the channel would interleave on its queue and reuse the launch key's video IVs.
     if (session.direct_usb_video && session.direct_usb_video->streaming.exchange(true)) {
@@ -1361,8 +1390,6 @@ namespace rtsp_stream {
 #endif
 
     auto stream_session = stream::session::alloc(config, session);
-    rtsp_server->insert(stream_session);
-
     if (stream::session::start(*stream_session, sock.remote_endpoint().address().to_string())) {
       BOOST_LOG(error) << "Failed to start a streaming session"sv;
 
@@ -1371,8 +1398,15 @@ namespace rtsp_stream {
         session.direct_usb_video->close();
       }
 #endif
-      rtsp_server->remove(stream_session);
       respond(sock, session, &option, 500, "Internal Server Error", req->sequenceNumber, {});
+      return;
+    }
+
+    // Insert only a running session, so terminate_sessions_by_cert can always stop what it finds.
+    if (!rtsp_server->insert(stream_session)) {
+      stream::session::stop(*stream_session);
+      stream::session::join(*stream_session);
+      respond(sock, session, &option, 403, "Forbidden", req->sequenceNumber, {});
       return;
     }
 

@@ -25,7 +25,7 @@
 // local includes
 #include "crypto.h"
 
-#if defined(SUNSHINE_TESTS) && defined(__linux__)
+#ifdef SUNSHINE_TESTS
 namespace rtsp_stream {
   struct launch_session_t;
 }  // namespace rtsp_stream
@@ -384,6 +384,14 @@ namespace nvhttp {
   std::string get_cert_by_uuid(std::string_view uuid);
 
   /**
+   * @brief Check whether a certificate belongs to exactly one enabled paired client.
+   *
+   * @param certificate_pem PEM-encoded client certificate, such as a launch session's `client_cert`.
+   * @return `true` only when the certificate parses and matches a unique enabled paired-client record.
+   */
+  bool is_enabled_client(std::string_view certificate_pem);
+
+  /**
    * @brief Get all paired clients.
    * @return The list of all paired clients.
    * @examples
@@ -413,12 +421,15 @@ namespace nvhttp {
    */
   namespace test_support {
     /**
-     * @brief Create the production HTTPS server with its app asset endpoint, optional launch routes and callback lifetime guard.
+     * @brief Create the production HTTPS server and expose its callback lifetime guard.
+     * @details Without launch requests only the app asset endpoint is registered, with no client verification. With them,
+     * client verification, every production GameStream route behind the paired-client gate and a launch inspection
+     * route are registered.
      *
      * @param certificate_file Path to the server certificate PEM file.
      * @param private_key_file Path to the matching private key PEM file.
      * @param handler_scope Receives the scope runner that prevents destruction during callbacks.
-     * @param launch_requests Whether to enable paired-client verification and routes for launch tests.
+     * @param launch_requests Whether to enable paired-client verification, the production GameStream routes and a launch inspection route.
      * @return HTTPS server ready for test endpoint configuration.
      */
     std::unique_ptr<SimpleWeb::ServerBase<SunshineHTTPS>> make_https_server(
@@ -427,6 +438,15 @@ namespace nvhttp {
       std::shared_ptr<SimpleWeb::ScopeRunner> &handler_scope,
       bool launch_requests = false
     );
+
+    /**
+     * @brief Raise a launch session through the production paired-client authorization check.
+     *
+     * @param launch_session Prepared launch session carrying the requesting client's certificate.
+     * @return `true` when the session was passed to `rtsp_stream::launch_session_raise`; `false` when its client is no
+     * longer enabled.
+     */
+    bool raise_launch(const std::shared_ptr<rtsp_stream::launch_session_t> &launch_session);
 
     /**
      * @brief Dispatch a plain-HTTP pairing request through the production handler.

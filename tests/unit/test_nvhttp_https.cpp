@@ -32,6 +32,7 @@
 #include <src/crypto.h>
 #include <src/nvhttp.h>
 #include <src/process.h>
+#include <src/rtsp.h>
 #include <src/utility.h>
 #include <src/uuid.h>
 
@@ -196,7 +197,7 @@ namespace {
 
     // Omit the launch parameters so even a regression returns before starting an app.
     const auto denied = client_a->request("GET", "/launch")->content.string();
-    EXPECT_NE(denied.find("status_code=\"403\""), std::string::npos) << denied;
+    EXPECT_NE(denied.find("status_code=\"401\""), std::string::npos) << denied;
   }
 
   /**
@@ -211,7 +212,59 @@ namespace {
     ASSERT_EQ(client->request("GET", prep_path)->content.string(), "Resume\n" + credentials.x509);
     ASSERT_TRUE(nvhttp::unpair_client(uuid));
     const auto denied = client->request("GET", "/resume")->content.string();
-    EXPECT_NE(denied.find("status_code=\"403\""), std::string::npos) << denied;
+    EXPECT_NE(denied.find("status_code=\"401\""), std::string::npos) << denied;
+  }
+
+  /**
+   * @brief A client disabled after its handshake cannot use any GameStream route over its existing connection.
+   */
+  TEST_F(LaunchIdentityTest, DisabledPeerLosesEveryRouteOnExistingConnection) {
+    const auto credentials = crypto::gen_creds("Route client", 2048);
+    const auto uuid = nvhttp::test_support::add_client("Route", credentials.x509, true);
+    ASSERT_FALSE(uuid.empty());
+
+    {
+      // An enabled client passes the gate and reaches the production handler, which rejects the incomplete request.
+      const auto client = make_client("route-enabled", credentials);
+      const auto allowed = client->request("GET", "/pair?phase=pairchallenge")->content.string();
+      EXPECT_EQ(allowed.find("status_code=\"401\""), std::string::npos) << allowed;
+      EXPECT_NE(allowed.find("status_code=\"400\""), std::string::npos) << allowed;
+    }
+
+    for (const std::string_view path : {"/cancel", "/serverinfo", "/applist", "/appasset?appid=1", "/pair?phase=pairchallenge", "/unknown"}) {
+      SCOPED_TRACE(path);
+      ASSERT_TRUE(nvhttp::set_client_enabled(uuid, true));
+      // Routes close their connection after responding, so each route gets its own connection, established while the
+      // client is enabled and closed before the next iteration.
+      const auto client = make_client("route", credentials);
+      ASSERT_EQ(client->request("GET", prep_path)->content.string(), "Route\n" + credentials.x509);
+      ASSERT_TRUE(nvhttp::set_client_enabled(uuid, false));
+      const auto denied = client->request("GET", std::string {path})->content.string();
+      EXPECT_NE(denied.find("status_code=\"401\""), std::string::npos) << denied;
+    }
+  }
+
+  /**
+   * @brief A prepared launch is raised for RTSP only while its client is still enabled.
+   */
+  TEST_F(LaunchIdentityTest, RaiseRequiresEnabledClient) {
+    const auto credentials = crypto::gen_creds("Raise client", 2048);
+    const auto uuid = nvhttp::test_support::add_client("Raise", credentials.x509, true);
+    ASSERT_FALSE(uuid.empty());
+    auto session = std::make_shared<rtsp_stream::launch_session_t>();
+    session->id = 4242;
+    session->client_cert = credentials.x509;
+    ASSERT_EQ(rtsp_stream::test_support::pending_launch(), nullptr);
+
+    ASSERT_TRUE(nvhttp::set_client_enabled(uuid, false));
+    EXPECT_FALSE(nvhttp::test_support::raise_launch(session));
+    EXPECT_EQ(rtsp_stream::test_support::pending_launch(), nullptr);
+
+    ASSERT_TRUE(nvhttp::set_client_enabled(uuid, true));
+    EXPECT_TRUE(nvhttp::test_support::raise_launch(session));
+    EXPECT_EQ(rtsp_stream::test_support::pending_launch(), session);
+    rtsp_stream::launch_session_clear(session->id);
+    EXPECT_EQ(rtsp_stream::test_support::pending_launch(), nullptr);
   }
 
 #ifdef __linux__
@@ -224,7 +277,7 @@ namespace {
     const auto first_uuid = nvhttp::test_support::add_client("First", first.x509, true);
     ASSERT_FALSE(first_uuid.empty());
     ASSERT_FALSE(nvhttp::test_support::add_client("Second", second.x509, true).empty());
-    const auto client_a = make_client("first", first);
+    auto client_a = make_client("first", first);
     const auto client_b = make_client("second", second);
 
     ASSERT_EQ(client_a->request("GET", prep_path)->content.string(), "First\n" + first.x509);
@@ -235,7 +288,10 @@ namespace {
     const auto token = uuid_util::uuid_t::generate().string();
     usb_stream_tunnel::test_support::offer_video(token, channel, std::chrono::steady_clock::now() + 1min);
     const SimpleWeb::CaseInsensitiveMultimap headers {{std::string {usb_stream_tunnel::video_launch_header}, token}};
-    EXPECT_EQ(client_a->request("GET", prep_path, {}, headers)->content.string(), "403");
+    const auto refused = client_a->request("GET", prep_path, {}, headers)->content.string();
+    EXPECT_NE(refused.find("status_code=\"401\""), std::string::npos) << refused;
+    // The refusal closes that connection; close the client too so the server finishes its TLS shutdown.
+    client_a.reset();
     EXPECT_FALSE(channel->claimed.load());
     EXPECT_EQ(client_b->request("GET", prep_path, {}, headers)->content.string(), "Second\n" + second.x509);
     EXPECT_TRUE(channel->claimed.load());

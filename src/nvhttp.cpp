@@ -1638,7 +1638,7 @@ namespace nvhttp {
       args.find("localAudioPlayMode"s) == std::end(args) ||
       args.find("appid"s) == std::end(args)
     ) {
-      tree.put("root.resume", 0);
+      tree.put("root.gamesession", 0);
       tree.put("root.<xmlattr>.status_code", 400);
       tree.put("root.<xmlattr>.status_message", "Missing a required launch parameter");
 
@@ -1649,7 +1649,7 @@ namespace nvhttp {
 
     auto current_appid = proc::proc.running();
     if (current_appid > 0) {
-      tree.put("root.resume", 0);
+      tree.put("root.gamesession", 0);
       tree.put("root.<xmlattr>.status_code", 400);
       tree.put("root.<xmlattr>.status_message", "An app is already running on this host");
 
@@ -1859,7 +1859,7 @@ namespace nvhttp {
 
       tree.put("root.<xmlattr>.status_code", 403);
       tree.put("root.<xmlattr>.status_message", "Encryption is mandatory for this host but unsupported by the client");
-      tree.put("root.gamesession", 0);
+      tree.put("root.resume", 0);
 
       return;
     }

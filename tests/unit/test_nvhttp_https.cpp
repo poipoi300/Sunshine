@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <memory>
 #include <string>
@@ -35,6 +36,7 @@
 #include <src/nvhttp.h>
 #include <src/process.h>
 #include <src/rtsp.h>
+#include <src/stream.h>
 #include <src/utility.h>
 #include <src/uuid.h>
 
@@ -162,6 +164,54 @@ namespace {
       client->config.timeout = 5;
       return client;
     }
+
+#ifdef __linux__
+    /**
+     * @brief Launch an app whose prep command waits, and run an action while it waits.
+     *
+     * @param name Base name for the client's certificate files.
+     * @param credentials Generated certificate of the launching client.
+     * @param during_prep Action run after the launch passed its checks and while its app prepares.
+     * @return The launch response body and the app ID that runs once the launch answered.
+     */
+    std::pair<std::string, int> launch_with_prep_action(const std::string &name, const crypto::creds_t &credentials, const std::function<void()> &during_prep) {
+      const auto prep = scratch / "prep.sh";
+      std::ofstream {prep} << "#!/bin/sh\ncd '" << scratch.string() << "' || exit 1\ntouch prep-started\n"
+                           << "i=0; while [ ! -e release ] && [ $i -lt 1000 ]; do sleep 0.01; i=$((i + 1)); done\n";
+      fs::permissions(prep, fs::perms::owner_all);
+
+      std::vector<proc::ctx_t> original_apps;
+      original_apps.swap(proc::proc.get_apps());
+      const auto restore = util::fail_guard([&original_apps]() {
+        proc::proc.terminate();
+        original_apps.swap(proc::proc.get_apps());
+      });
+      proc::ctx_t app {};
+      app.id = "7";
+      app.name = "Prepared";
+      app.working_dir = scratch.string();
+      app.prep_cmds.emplace_back(prep.string(), "", false);
+      proc::proc.get_apps().push_back(std::move(app));
+
+      const auto client = make_client(name, credentials);
+      auto answer = std::async(std::launch::async, [&client]() {
+        return client->request("GET", "/launch?appid=7&rikey=00112233445566778899aabbccddeeff&rikeyid=1&localAudioPlayMode=0")->content.string();
+      });
+      {
+        const auto release = util::fail_guard([this]() {
+          std::ofstream {scratch / "release"};
+        });
+        const auto deadline = std::chrono::steady_clock::now() + 10s;
+        while (!fs::exists(scratch / "prep-started") && std::chrono::steady_clock::now() < deadline) {
+          std::this_thread::sleep_for(10ms);
+        }
+        EXPECT_TRUE(fs::exists(scratch / "prep-started")) << "The launch never ran its prep command";
+        during_prep();
+      }
+      auto body = answer.get();
+      return {std::move(body), proc::proc.running()};
+    }
+#endif
 
     static constexpr auto prep_path = "/test-launch-session?rikey=00112233445566778899aabbccddeeff&rikeyid=1&appid=0";  ///< Safe launch preparation endpoint.
     std::jthread server_thread;  ///< Test HTTPS server worker.
@@ -379,6 +429,153 @@ namespace {
     const auto start = std::chrono::steady_clock::now();
     EXPECT_EQ(peer.wait_for_tcp_close(), boost::asio::error::eof);
     EXPECT_LT(std::chrono::steady_clock::now() - start, nvhttp::SunshineHTTPS::shutdown_timeout - 2s);
+  }
+
+  /**
+   * @brief Keep another enabled client's launch pending while that client's earlier stream still runs.
+   *
+   * The running stream makes `/launch` and `/resume` skip display setup and encoder probing, so a request reaches the
+   * raise even without a GPU.
+   */
+  struct other_client_launch_t {
+    /**
+     * @brief Pair the other client, start its stream session and optionally raise its launch.
+     *
+     * @param credentials The other client's generated certificate.
+     * @param raise_now Whether to raise the launch now rather than later through `raise()`.
+     */
+    explicit other_client_launch_t(const crypto::creds_t &credentials, bool raise_now = true) {
+      paired = !nvhttp::test_support::add_client("Other", credentials.x509, true).empty();
+      launch->id = 5150;
+      launch->client_cert = credentials.x509;
+      // Allocation derives stream keys from the launch key and IV that GameStream launches always provide.
+      launch->gcm_key.resize(16);
+      launch->iv.resize(16);
+      session = stream::session::alloc(config, *launch);
+      inserted = rtsp_stream::test_support::insert_session(session);
+      if (raise_now) {
+        raise();
+      }
+    }
+
+    /**
+     * @brief Raise the other client's launch so it waits for its RTSP handshake.
+     */
+    void raise() {
+      raised = nvhttp::test_support::raise_launch(launch);
+    }
+
+    /**
+     * @brief Clear the pending launch and remove the stream session.
+     */
+    ~other_client_launch_t() {
+      rtsp_stream::launch_session_clear(launch->id);
+      if (inserted) {
+        rtsp_stream::test_support::remove_session(session);
+      }
+    }
+
+    other_client_launch_t(const other_client_launch_t &) = delete;
+    other_client_launch_t &operator=(const other_client_launch_t &) = delete;
+
+    std::shared_ptr<rtsp_stream::launch_session_t> launch = std::make_shared<rtsp_stream::launch_session_t>();  ///< The pending launch.
+    stream::config_t config {};  ///< Stream configuration used to allocate the session.
+    std::shared_ptr<stream::session_t> session;  ///< The other client's running stream session.
+    bool paired = false;  ///< Whether the other client was paired.
+    bool inserted = false;  ///< Whether the stream session joined the RTSP session list.
+    bool raised = false;  ///< Whether the launch is pending.
+  };
+
+  /**
+   * @brief A launch is refused while another client's launch waits for its RTSP handshake.
+   */
+  TEST_F(LaunchIdentityTest, LaunchRefusedWhileAnotherLaunchIsPending) {
+    const other_client_launch_t pending {crypto::gen_creds("Pending launch client", 2048)};
+    ASSERT_TRUE(pending.paired && pending.inserted && pending.raised);
+    const auto credentials = crypto::gen_creds("Busy launch client", 2048);
+    ASSERT_FALSE(nvhttp::test_support::add_client("Busy", credentials.x509, true).empty());
+
+    const auto client = make_client("busy-launch", credentials);
+    const auto answer = client->request("GET", "/launch?appid=0&rikey=00112233445566778899aabbccddeeff&rikeyid=1&localAudioPlayMode=1")->content.string();
+    EXPECT_NE(answer.find("status_code=\"503\""), std::string::npos) << answer;
+    EXPECT_NE(answer.find("Another launch is waiting for its stream to start"), std::string::npos) << answer;
+    EXPECT_NE(answer.find("<gamesession>0</gamesession>"), std::string::npos) << answer;
+    EXPECT_EQ(rtsp_stream::test_support::pending_launch(), pending.launch) << "The other client's launch must stay pending";
+    EXPECT_EQ(client->request("GET", "/test-host-audio")->content.string(), "0") << "A refused launch must not change the host audio choice";
+  }
+
+#ifdef __linux__
+  /**
+   * @brief A launch that another launch overtakes while its app prepares is refused, and its app is terminated.
+   *
+   * The other launch is raised while this launch's prep command runs, after this launch passed its pending check, as
+   * could happen if the HTTPS server ran more than one thread.
+   */
+  TEST_F(LaunchIdentityTest, LaunchRefusedWhenAnotherLaunchIsRaisedDuringPrep) {
+    other_client_launch_t pending {crypto::gen_creds("Overtaking launch client", 2048), false};
+    ASSERT_TRUE(pending.paired && pending.inserted);
+    const auto credentials = crypto::gen_creds("Overtaken launch client", 2048);
+    ASSERT_FALSE(nvhttp::test_support::add_client("Overtaken", credentials.x509, true).empty());
+
+    const auto [body, running] = launch_with_prep_action("overtaken-launch", credentials, [&pending]() {
+      pending.raise();
+    });
+    EXPECT_TRUE(pending.raised);
+    EXPECT_NE(body.find("status_code=\"503\""), std::string::npos) << body;
+    EXPECT_NE(body.find("<gamesession>0</gamesession>"), std::string::npos) << body;
+    EXPECT_EQ(rtsp_stream::test_support::pending_launch(), pending.launch) << "The overtaking launch must stay pending";
+    EXPECT_EQ(running, 0) << "The refused launch must terminate the app it started";
+  }
+
+  /**
+   * @brief A launch whose client is disabled while its app prepares is refused, and its app is terminated.
+   */
+  TEST_F(LaunchIdentityTest, LaunchRefusedWhenClientIsDisabledDuringPrep) {
+    // A running stream session makes the launch skip display setup and encoder probing.
+    const other_client_launch_t streaming {crypto::gen_creds("Streaming client", 2048), false};
+    ASSERT_TRUE(streaming.paired && streaming.inserted);
+    const auto credentials = crypto::gen_creds("Disabled launch client", 2048);
+    const auto uuid = nvhttp::test_support::add_client("Disabled", credentials.x509, true);
+    ASSERT_FALSE(uuid.empty());
+
+    const auto [body, running] = launch_with_prep_action("disabled-launch", credentials, [&uuid]() {
+      EXPECT_TRUE(nvhttp::set_client_enabled(uuid, false));
+    });
+    EXPECT_NE(body.find("status_code=\"403\""), std::string::npos) << body;
+    EXPECT_NE(body.find("<gamesession>0</gamesession>"), std::string::npos) << body;
+    EXPECT_EQ(rtsp_stream::test_support::pending_launch(), nullptr) << "A disabled client's launch must not be pending";
+    EXPECT_EQ(running, 0) << "The refused launch must terminate the app it started";
+  }
+#endif
+
+  /**
+   * @brief A resume is refused while another client's launch waits for its RTSP handshake, and the app keeps running.
+   */
+  TEST_F(LaunchIdentityTest, ResumeRefusedWhileAnotherLaunchIsPending) {
+    std::vector<proc::ctx_t> original_apps;
+    original_apps.swap(proc::proc.get_apps());
+    const auto restore = util::fail_guard([&original_apps]() {
+      proc::proc.terminate();
+      original_apps.swap(proc::proc.get_apps());
+    });
+    proc::ctx_t desktop {};
+    desktop.id = "5";
+    desktop.name = "Busy desktop";
+    proc::proc.get_apps().push_back(std::move(desktop));
+    ASSERT_EQ(proc::proc.execute(5, std::make_shared<rtsp_stream::launch_session_t>()), 0);
+
+    const other_client_launch_t pending {crypto::gen_creds("Pending resume client", 2048)};
+    ASSERT_TRUE(pending.paired && pending.inserted && pending.raised);
+    const auto credentials = crypto::gen_creds("Busy resume client", 2048);
+    ASSERT_FALSE(nvhttp::test_support::add_client("Busy", credentials.x509, true).empty());
+
+    const auto client = make_client("busy-resume", credentials);
+    const auto answer = client->request("GET", "/resume?rikey=00112233445566778899aabbccddeeff&rikeyid=1")->content.string();
+    EXPECT_NE(answer.find("status_code=\"503\""), std::string::npos) << answer;
+    EXPECT_NE(answer.find("Another launch is waiting for its stream to start"), std::string::npos) << answer;
+    EXPECT_NE(answer.find("<resume>0</resume>"), std::string::npos) << answer;
+    EXPECT_EQ(rtsp_stream::test_support::pending_launch(), pending.launch) << "The other client's launch must stay pending";
+    EXPECT_EQ(proc::proc.running(), 5) << "A refused resume must leave the running app alone";
   }
 
   /**

@@ -452,13 +452,13 @@ namespace nvhttp {
     /**
      * @brief Create the production HTTPS server and expose its callback lifetime guard.
      * @details Without launch requests only the app asset endpoint is registered, with no client verification. With them,
-     * client verification, every production GameStream route behind the paired-client gate and a launch inspection
-     * route are registered.
+     * client verification, every production GameStream route behind the paired-client gate, a launch inspection route
+     * and a stored host audio inspection route are registered.
      *
      * @param certificate_file Path to the server certificate PEM file.
      * @param private_key_file Path to the matching private key PEM file.
      * @param handler_scope Receives the scope runner that prevents destruction during callbacks.
-     * @param launch_requests Whether to enable paired-client verification, the production GameStream routes and a launch inspection route.
+     * @param launch_requests Whether to enable paired-client verification, the production GameStream routes and the inspection routes.
      * @return HTTPS server ready for test endpoint configuration.
      */
     std::unique_ptr<SimpleWeb::ServerBase<SunshineHTTPS>> make_https_server(
@@ -472,8 +472,8 @@ namespace nvhttp {
      * @brief Raise a launch session through the production paired-client authorization check.
      *
      * @param launch_session Prepared launch session carrying the requesting client's certificate.
-     * @return `true` when the session was passed to `rtsp_stream::launch_session_raise`; `false` when its client is no
-     * longer enabled.
+     * @return `true` when the session now waits for its RTSP handshake; `false` when its client is no longer enabled or
+     * another launch is still pending.
      */
     bool raise_launch(const std::shared_ptr<rtsp_stream::launch_session_t> &launch_session);
 

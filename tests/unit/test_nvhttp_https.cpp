@@ -1,6 +1,6 @@
 /**
  * @file tests/unit/test_nvhttp_https.cpp
- * @brief Exercise the GameStream HTTPS server and its application asset endpoint.
+ * @brief Exercise the GameStream HTTPS server, its application asset endpoint and launch client identity.
  */
 
 // test includes
@@ -12,6 +12,7 @@
 #include <format>
 #include <fstream>
 #include <future>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -27,11 +28,17 @@
 #endif
 
 // local includes
+#include <src/config.h>
 #include <src/crypto.h>
 #include <src/nvhttp.h>
 #include <src/process.h>
 #include <src/utility.h>
 #include <src/uuid.h>
+
+#ifdef __linux__
+  // local includes
+  #include <src/usb_stream_tunnel.h>
+#endif
 
 namespace {
   using namespace std::chrono_literals;
@@ -54,7 +61,7 @@ namespace {
       std::ofstream {certificate_file} << credentials.x509;
       std::ofstream {private_key_file} << credentials.pkey;
 
-      server = nvhttp::test_support::make_https_server(certificate_file.string(), private_key_file.string(), handler_scope);
+      server = nvhttp::test_support::make_https_server(certificate_file.string(), private_key_file.string(), handler_scope, launch_requests);
       server->io_service = std::make_shared<boost::asio::io_context>();
       server->config.address = "127.0.0.1";
       server->config.port = 0;
@@ -86,7 +93,159 @@ namespace {
     unsigned short port = 0;  ///< Assigned loopback port.
     std::filesystem::path certificate_file;  ///< Generated server certificate.
     std::filesystem::path private_key_file;  ///< Generated server private key.
+    bool launch_requests = false;  ///< Enable the paired-client launch test routes.
   };
+
+  /**
+   * @brief Exercise launch requests from independent TLS clients with synthetic pairing state.
+   */
+  struct LaunchIdentityTest: NvhttpHttpsTest {
+    using Client = SimpleWeb::Client<SimpleWeb::HTTPS>;  ///< HTTPS client supporting a persistent test connection.
+
+    /**
+     * @brief Start the HTTPS server and isolate its pairing state from the user's state.
+     */
+    void SetUp() override {
+      launch_requests = true;
+      ASSERT_NO_FATAL_FAILURE(NvhttpHttpsTest::SetUp());
+      const auto scratch_dir = fs::path {SUNSHINE_TEST_BIN_DIR} / ("launch-identity-" + uuid_util::uuid_t::generate().string());
+      ASSERT_TRUE(fs::create_directory(scratch_dir));
+      scratch = scratch_dir;
+      original_state_file = std::exchange(config::nvhttp.file_state, (scratch / "state.json").string());
+#ifdef __linux__
+      original_usb = std::exchange(config::nvhttp.usb_wired_streaming_enabled, true);
+#endif
+      nvhttp::test_support::reset_client_state();
+      server_thread = std::jthread([this]() {
+        server->io_service->run();
+      });
+    }
+
+    /**
+     * @brief Stop the server and restore the test process's pairing configuration.
+     */
+    void TearDown() override {
+      if (server_thread.joinable()) {
+        server->io_service->stop();
+        server_thread.join();
+      }
+      NvhttpHttpsTest::TearDown();
+      if (!scratch.empty()) {
+        nvhttp::test_support::reset_client_state();
+        config::nvhttp.file_state = original_state_file;
+#ifdef __linux__
+        config::nvhttp.usb_wired_streaming_enabled = original_usb;
+#endif
+        std::error_code ec;
+        fs::remove_all(scratch, ec);
+        EXPECT_FALSE(ec) << ec.message();
+      }
+    }
+
+    /**
+     * @brief Construct a client that presents the supplied generated certificate.
+     *
+     * @param name Base name for the generated certificate and key files.
+     * @param credentials Generated TLS certificate and private key.
+     * @return HTTPS client for the test listener.
+     */
+    std::unique_ptr<Client> make_client(const std::string &name, const crypto::creds_t &credentials) {
+      const auto cert = scratch / (name + ".crt");
+      const auto key = scratch / (name + ".key");
+      EXPECT_TRUE((std::ofstream {cert} << credentials.x509));
+      EXPECT_TRUE((std::ofstream {key} << credentials.pkey));
+      auto client = std::make_unique<Client>(std::format("127.0.0.1:{}", port), false, cert.string(), key.string());
+      client->config.timeout_connect = 5;
+      client->config.timeout = 5;
+      return client;
+    }
+
+    static constexpr auto prep_path = "/test-launch-session?rikey=00112233445566778899aabbccddeeff&rikeyid=1&appid=0";  ///< Safe launch preparation endpoint.
+    std::jthread server_thread;  ///< Test HTTPS server worker.
+    fs::path scratch;  ///< Private state and certificate directory.
+    std::string original_state_file;  ///< State-file option restored after the test.
+#ifdef __linux__
+    bool original_usb = false;  ///< USB launch setting restored after the test.
+#endif
+  };
+
+  /**
+   * @brief A different handshake cannot replace the certificate on an existing request.
+   */
+  TEST_F(LaunchIdentityTest, LaunchRejectsDisabledPeerOnExistingConnection) {
+    const auto first = crypto::gen_creds("First launch client", 2048);
+    const auto second = crypto::gen_creds("Second launch client", 2048);
+    const auto first_uuid = nvhttp::test_support::add_client("First", first.x509, true);
+    ASSERT_FALSE(first_uuid.empty());
+    ASSERT_FALSE(nvhttp::test_support::add_client("Second", second.x509, true).empty());
+    const auto client_a = make_client("first", first);
+    const auto client_b = make_client("second", second);
+
+    ASSERT_EQ(client_a->request("GET", prep_path)->content.string(), "First\n" + first.x509);
+    ASSERT_EQ(client_b->request("GET", prep_path)->content.string(), "Second\n" + second.x509);
+    EXPECT_EQ(client_a->request("GET", prep_path)->content.string(), "First\n" + first.x509);
+
+    ASSERT_TRUE(nvhttp::set_client_enabled(first_uuid, false));
+    {
+      // A new handshake from the disabled client is refused before any request handler runs. Leaving the scope closes
+      // that connection, which lets the server finish its TLS shutdown before it serves the next request.
+      const auto reconnect = make_client("first-reconnect", first);
+      const auto unauthorized = reconnect->request("GET", prep_path)->content.string();
+      EXPECT_NE(unauthorized.find("status_code=\"401\""), std::string::npos) << unauthorized;
+    }
+
+    // Omit the launch parameters so even a regression returns before starting an app.
+    const auto denied = client_a->request("GET", "/launch")->content.string();
+    EXPECT_NE(denied.find("status_code=\"403\""), std::string::npos) << denied;
+  }
+
+  /**
+   * @brief A connection whose certificate was removed cannot resume a session.
+   */
+  TEST_F(LaunchIdentityTest, ResumeRejectsUnpairedPeerOnExistingConnection) {
+    const auto credentials = crypto::gen_creds("Resume client", 2048);
+    const auto uuid = nvhttp::test_support::add_client("Resume", credentials.x509, true);
+    ASSERT_FALSE(uuid.empty());
+    const auto client = make_client("resume", credentials);
+
+    ASSERT_EQ(client->request("GET", prep_path)->content.string(), "Resume\n" + credentials.x509);
+    ASSERT_TRUE(nvhttp::unpair_client(uuid));
+    const auto denied = client->request("GET", "/resume")->content.string();
+    EXPECT_NE(denied.find("status_code=\"403\""), std::string::npos) << denied;
+  }
+
+#ifdef __linux__
+  /**
+   * @brief Rejected launch preparation leaves a USB token usable by its next enabled requester.
+   */
+  TEST_F(LaunchIdentityTest, DisabledPeerCannotClaimUsbVideoToken) {
+    const auto first = crypto::gen_creds("First USB client", 2048);
+    const auto second = crypto::gen_creds("Second USB client", 2048);
+    const auto first_uuid = nvhttp::test_support::add_client("First", first.x509, true);
+    ASSERT_FALSE(first_uuid.empty());
+    ASSERT_FALSE(nvhttp::test_support::add_client("Second", second.x509, true).empty());
+    const auto client_a = make_client("first", first);
+    const auto client_b = make_client("second", second);
+
+    ASSERT_EQ(client_a->request("GET", prep_path)->content.string(), "First\n" + first.x509);
+    ASSERT_EQ(client_b->request("GET", prep_path)->content.string(), "Second\n" + second.x509);
+    ASSERT_TRUE(nvhttp::set_client_enabled(first_uuid, false));
+
+    auto channel = std::make_shared<usb_stream_tunnel::video_channel>();
+    const auto token = uuid_util::uuid_t::generate().string();
+    usb_stream_tunnel::test_support::offer_video(token, channel, std::chrono::steady_clock::now() + 1min);
+    const SimpleWeb::CaseInsensitiveMultimap headers {{std::string {usb_stream_tunnel::video_launch_header}, token}};
+    EXPECT_EQ(client_a->request("GET", prep_path, {}, headers)->content.string(), "403");
+    EXPECT_FALSE(channel->claimed.load());
+    EXPECT_EQ(client_b->request("GET", prep_path, {}, headers)->content.string(), "Second\n" + second.x509);
+    EXPECT_TRUE(channel->claimed.load());
+
+    // The production launch handler binds tokens for the requesting client; an unknown token stops it before setup.
+    const SimpleWeb::CaseInsensitiveMultimap unknown_token {{std::string {usb_stream_tunnel::video_launch_header}, uuid_util::uuid_t::generate().string()}};
+    const auto invalid = client_b->request("GET", "/launch?rikey=00112233445566778899aabbccddeeff&rikeyid=1&localAudioPlayMode=0&appid=0", {}, unknown_token)->content.string();
+    EXPECT_NE(invalid.find("Direct USB video token is invalid or expired"), std::string::npos) << invalid;
+  }
+#endif
 
   /**
    * @brief Check that HTTPS callbacks retain the server's lifetime guard.

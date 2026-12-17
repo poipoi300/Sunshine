@@ -113,7 +113,21 @@ namespace nvhttp {
       SimpleWeb::error_code ec;
       shutdown(ec);
     }
+
+  private:
+    friend class SimpleWeb::Server<SunshineHTTPS>;
+    crypto::x509_t verified_client_certificate;  ///< Owned peer certificate set when Sunshine accepts the TLS handshake.
   };
+}  // namespace nvhttp
+
+namespace SimpleWeb {
+  // Defined in nvhttp.cpp. Declaring the explicit specialization here keeps other translation units from
+  // implicitly instantiating SimpleWeb's empty primary Server template for SunshineHTTPS.
+  template<>
+  class Server<nvhttp::SunshineHTTPS>;
+}  // namespace SimpleWeb
+
+namespace nvhttp {
 
   /**
    * @brief Enumerates supported pAIR PHASE options.
@@ -399,17 +413,19 @@ namespace nvhttp {
    */
   namespace test_support {
     /**
-     * @brief Create the production HTTPS server with its app asset endpoint and expose its callback lifetime guard.
+     * @brief Create the production HTTPS server with its app asset endpoint, optional launch routes and callback lifetime guard.
      *
      * @param certificate_file Path to the server certificate PEM file.
      * @param private_key_file Path to the matching private key PEM file.
      * @param handler_scope Receives the scope runner that prevents destruction during callbacks.
+     * @param launch_requests Whether to enable paired-client verification and routes for launch tests.
      * @return HTTPS server ready for test endpoint configuration.
      */
     std::unique_ptr<SimpleWeb::ServerBase<SunshineHTTPS>> make_https_server(
       const std::string &certificate_file,
       const std::string &private_key_file,
-      std::shared_ptr<SimpleWeb::ScopeRunner> &handler_scope
+      std::shared_ptr<SimpleWeb::ScopeRunner> &handler_scope,
+      bool launch_requests = false
     );
 
     /**

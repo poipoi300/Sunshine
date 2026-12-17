@@ -13,6 +13,7 @@
 #include <format>
 #include <fstream>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -69,9 +70,21 @@ namespace nvhttp {
   }
 
   /**
-   * @brief HTTPS server backend that adds Sunshine's client-certificate verification.
+   * @brief Paired client identity copied into a launch session.
    */
-  class SunshineHTTPSServer: public SimpleWeb::ServerBase<SunshineHTTPS> {
+  struct launch_client_t {
+    std::string certificate;  ///< Canonical certificate PEM of the verified peer.
+    std::string name;  ///< Friendly name from the current paired-client record.
+  };
+}  // namespace nvhttp
+
+namespace SimpleWeb {
+  /**
+   * @brief HTTPS server backend that adds Sunshine's client-certificate verification.
+   * @details SimpleWeb grants Server specializations access to the connection behind a Request.
+   */
+  template<>
+  class Server<nvhttp::SunshineHTTPS>: public ServerBase<nvhttp::SunshineHTTPS> {
   public:
     /**
      * @brief Initialize the HTTPS server with Sunshine's certificate and key files.
@@ -79,8 +92,8 @@ namespace nvhttp {
      * @param certification_file Path to the server certificate file.
      * @param private_key_file Path to the matching private key file.
      */
-    SunshineHTTPSServer(const std::string &certification_file, const std::string &private_key_file):
-        ServerBase<SunshineHTTPS>::ServerBase(443) {
+    Server(const std::string &certification_file, const std::string &private_key_file):
+        ServerBase(443) {
       // Disabling TLS 1.0 and 1.1 (see RFC 8996)
       context.set_options(boost::asio::ssl::context::no_tlsv1);
       context.set_options(boost::asio::ssl::context::no_tlsv1_1);
@@ -88,8 +101,16 @@ namespace nvhttp {
       context.use_private_key_file(private_key_file, boost::asio::ssl::context::pem);
     }
 
-    std::function<int(SSL *)> verify;  ///< Callback that validates a client's TLS certificate after handshake.
+    std::function<bool(X509 *)> verify;  ///< Callback that validates a client's TLS certificate after handshake.
     std::function<void(std::shared_ptr<Response>, std::shared_ptr<Request>)> on_verify_failed;  ///< Handler used to return the pairing challenge when client verification fails.
+
+    /**
+     * @brief Look up the current enabled paired client for an authenticated request.
+     *
+     * @param request HTTPS request whose connection supplies the verified certificate.
+     * @return Paired client identity, or no value when the connection is unauthenticated or the client is no longer enabled.
+     */
+    static std::optional<nvhttp::launch_client_t> get_launch_client(const Request &request);
 
   protected:
     boost::asio::ssl::context context {boost::asio::ssl::context::tls_server};  ///< TLS server context configured with Sunshine's certificate and protocol policy.
@@ -117,11 +138,22 @@ namespace nvhttp {
      */
     void handle_handshake(const std::shared_ptr<Session> &session, const SimpleWeb::error_code &ec) {
       if (!ec) {
-        if (verify && !verify(session->connection->socket->native_handle())) {
-          this->write(session, on_verify_failed);
-        } else {
-          this->read(session);
+        auto &socket = *session->connection->socket;
+        if (verify) {
+          crypto::x509_t certificate {
+#if OPENSSL_VERSION_MAJOR >= 3
+            SSL_get1_peer_certificate(socket.native_handle())
+#else
+            SSL_get_peer_certificate(socket.native_handle())
+#endif
+          };
+          if (!verify(certificate.get())) {
+            this->write(session, on_verify_failed);
+            return;
+          }
+          socket.verified_client_certificate = std::move(certificate);
         }
+        this->read(session);
       } else if (this->on_error) {
         this->on_error(session->request, ec);
       }
@@ -162,11 +194,13 @@ namespace nvhttp {
       });
     }
   };
+}  // namespace SimpleWeb
 
+namespace nvhttp {
   /**
    * @brief HTTPS server type used for GameStream endpoints requiring TLS.
    */
-  using https_server_t = SunshineHTTPSServer;
+  using https_server_t = SimpleWeb::Server<SunshineHTTPS>;
   /**
    * @brief Plain HTTP server type used for GameStream endpoints without TLS.
    */
@@ -214,10 +248,6 @@ namespace nvhttp {
 
   client_t client_root;  ///< In-memory representation of the paired-client database.
   std::atomic<uint32_t> session_id_counter;  ///< Monotonic counter used to allocate GameStream session IDs.
-
-  // Set by TLS verify callback, read by launch/resume handler (single-threaded HTTPS server)
-  std::string last_verified_client_cert;  ///< Last client certificate accepted by the TLS verify callback.  // NOSONAR(cpp:S5421): intentionally mutable global
-  std::string last_verified_client_name;  ///< Friendly name of last client certificate accepted by the TLS verify callback. // NOSONAR(cpp:S5421): intentionally mutable global
 
   /**
    * @brief Case-insensitive map used for HTTP headers and query parameters.
@@ -342,23 +372,23 @@ namespace nvhttp {
   }
 
   /**
-   * @brief Check whether a certificate exactly matches an enabled paired-client record.
+   * @brief Find the unique enabled paired-client record matching a certificate.
    *
-   * @param certificate Parsed client certificate to compare by canonical X.509 identity.
-   * @return `true` only when exactly one matching paired-client record is enabled.
-   * @note The caller must hold `client_auth_mutex()`.
+   * @param certificate Parsed client certificate to compare by X.509 identity.
+   * @return Matching paired record or `nullptr` for a disabled, missing or ambiguous client.
+   * @note The caller must hold `client_auth_mutex()` while using the returned record.
    */
-  bool is_client_enabled(const X509 *certificate) {
-    bool matched = false;
+  const named_cert_t *find_enabled_client(const X509 *certificate) {
+    const named_cert_t *matched = nullptr;
     for (const auto &named_cert : client_root.named_devices) {
       if (auto stored_certificate = crypto::x509(named_cert.cert); !stored_certificate || X509_cmp(stored_certificate.get(), certificate) != 0) {
         continue;
       }
 
       if (matched || !named_cert.enabled) {
-        return false;
+        return nullptr;
       }
-      matched = true;
+      matched = &named_cert;
     }
     return matched;
   }
@@ -374,7 +404,40 @@ namespace nvhttp {
     if (const auto verification_error = cert_chain.verify(certificate); verification_error) {
       return verification_error;
     }
-    return is_client_enabled(certificate) ? nullptr : "Client certificate identity is not enabled";
+    return find_enabled_client(certificate) ? nullptr : "Client certificate identity is not enabled";
+  }
+}  // namespace nvhttp
+
+namespace SimpleWeb {
+  std::optional<nvhttp::launch_client_t> Server<nvhttp::SunshineHTTPS>::get_launch_client(const Request &request) {
+    const auto connection = request.connection.lock();
+    if (!connection || !connection->socket->verified_client_certificate) {
+      return std::nullopt;
+    }
+
+    std::lock_guard lock {nvhttp::client_auth_mutex()};
+    if (const auto *client = nvhttp::find_enabled_client(connection->socket->verified_client_certificate.get())) {
+      return nvhttp::launch_client_t {client->cert, client->name};
+    }
+    return std::nullopt;
+  }
+}  // namespace SimpleWeb
+
+namespace nvhttp {
+  /**
+   * @brief Authorize a launch or resume using the requesting TLS connection.
+   *
+   * @param request HTTPS request sent by the client.
+   * @param tree XML response property tree populated if authorization fails.
+   * @return Current authorized identity for launch-session attribution.
+   */
+  std::optional<launch_client_t> authorize_launch(const req_https_t &request, pt::ptree &tree) {
+    auto client = https_server_t::get_launch_client(*request);
+    if (!client) {
+      tree.put("root.<xmlattr>.status_code", 403);
+      tree.put("root.<xmlattr>.status_message", "An enabled paired client is required");
+    }
+    return client;
   }
 
 #ifdef __linux__
@@ -411,21 +474,18 @@ namespace nvhttp {
       return true;
     }
 
-    bool client_authorized = false;
-    if (!session.client_cert.empty()) {
-      if (auto certificate = crypto::x509(session.client_cert)) {
-        std::lock_guard lock {client_auth_mutex()};
-        client_authorized = verify_client_certificate(certificate.get()) == nullptr;
+    auto certificate = crypto::x509(session.client_cert);
+    {
+      // Serialize token consumption with changes to the paired client's authorization.
+      std::lock_guard lock {client_auth_mutex()};
+      if (!certificate || verify_client_certificate(certificate.get())) {
+        tree.put("root.<xmlattr>.status_code", 403);
+        tree.put("root.<xmlattr>.status_message", "Direct USB video requires an enabled paired client");
+        return false;
       }
-    }
-    if (!client_authorized) {
-      tree.put("root.<xmlattr>.status_code", 403);
-      tree.put("root.<xmlattr>.status_message", "Direct USB video requires an enabled paired client");
-      return false;
-    }
-
-    if (std::next(first) == last) {
-      session.direct_usb_video = usb_stream_tunnel::claim_video(first->second);
+      if (std::next(first) == last) {
+        session.direct_usb_video = usb_stream_tunnel::claim_video(first->second);
+      }
     }
     if (!session.direct_usb_video) {
       tree.put("root.<xmlattr>.status_code", 400);
@@ -546,10 +606,11 @@ namespace nvhttp {
    * @brief Create launch session.
    *
    * @param host_audio Host audio.
-   * @param args Arguments forwarded to the callable or parser.
+   * @param args Parsed stream launch parameters.
+   * @param client Authorized identity of the requesting connection.
    * @return Constructed launch session object.
    */
-  std::shared_ptr<rtsp_stream::launch_session_t> make_launch_session(bool host_audio, const args_t &args) {
+  std::shared_ptr<rtsp_stream::launch_session_t> make_launch_session(bool host_audio, const args_t &args, const launch_client_t &client) {
     auto launch_session = std::make_shared<rtsp_stream::launch_session_t>();
 
     launch_session->id = ++session_id_counter;
@@ -597,8 +658,8 @@ namespace nvhttp {
       launch_session->rtsp_iv_counter = 0;
     }
     launch_session->rtsp_url_scheme = launch_session->rtsp_cipher ? "rtspenc://"s : "rtsp://"s;
-    launch_session->client_cert = last_verified_client_cert;
-    launch_session->client_name = last_verified_client_name;
+    launch_session->client_cert = client.certificate;
+    launch_session->client_name = client.name;
 
     // Generate the unique identifiers for this connection that we will send later during RTSP handshake
     std::array<unsigned char, 8> raw_payload;
@@ -1478,6 +1539,12 @@ namespace nvhttp {
       }
     });
 
+    const auto client = authorize_launch(request, tree);
+    if (!client) {
+      tree.put("root.gamesession", 0);
+      return;
+    }
+
     auto args = request->parse_query_string();
     if (
       args.find("rikey"s) == std::end(args) ||
@@ -1504,7 +1571,7 @@ namespace nvhttp {
     }
 
     host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
-    auto launch_session = make_launch_session(host_audio, args);
+    auto launch_session = make_launch_session(host_audio, args, *client);
 
 #ifdef __linux__
     if (!bind_direct_usb_video(request->header, *launch_session, tree)) {
@@ -1606,6 +1673,12 @@ namespace nvhttp {
       response->close_connection_after_response = true;
     });
 
+    const auto client = authorize_launch(request, tree);
+    if (!client) {
+      tree.put("root.resume", 0);
+      return;
+    }
+
     auto current_appid = proc::proc.running();
     if (current_appid == 0) {
       tree.put("root.resume", 0);
@@ -1634,7 +1707,7 @@ namespace nvhttp {
     if (no_active_sessions && args.find("localAudioPlayMode"s) != std::end(args)) {
       host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
     }
-    const auto launch_session = make_launch_session(host_audio, args);
+    const auto launch_session = make_launch_session(host_audio, args, *client);
 
 #ifdef __linux__
     if (!bind_direct_usb_video(request->header, *launch_session, tree)) {
@@ -1779,13 +1852,59 @@ namespace nvhttp {
   }
 
   /**
-   * @brief Check whether a paired client certificate is allowed to connect and retrieve its friendly name.
+   * @brief Configure TLS peer verification and the unauthorized-client response.
    *
-   * @param cert_pem PEM-encoded client certificate to look up.
-   * @return Pair of (bool enabled, string name) where "enabled" is True when the client certificate belongs to an
-             enabled device and "name" is the friendly client name set during pairing.
+   * @param https_server GameStream HTTPS server to configure.
    */
-  std::pair<bool, std::string> get_client_status(const std::string_view cert_pem);
+  void configure_client_verification(https_server_t &https_server) {
+    // Verify certificates after establishing connection
+    https_server.verify = [](X509 *certificate) {
+      if (!certificate) {
+        BOOST_LOG(info) << "unknown -- denied"sv;
+        return false;
+      }
+
+      std::lock_guard lock {client_auth_mutex()};
+      const auto *error = verify_client_certificate(certificate);
+      std::array<char, 256> subject_name {};
+      X509_NAME_oneline(X509_get_subject_name(certificate), subject_name.data(), subject_name.size());
+      BOOST_LOG(debug) << subject_name.data() << " -- "sv << (error ? "denied"sv : "verified"sv);
+      if (error) {
+        BOOST_LOG(warning) << "SSL Verification error :: "sv << error;
+      }
+      return !error;
+    };
+
+    https_server.on_verify_failed = [](resp_https_t resp, req_https_t req) {
+      pt::ptree tree;
+      auto g = util::fail_guard([&tree, &resp]() {
+        std::ostringstream data;
+
+        pt::write_xml(data, tree);
+        resp->write(data.str());
+        resp->close_connection_after_response = true;
+      });
+
+      tree.put("root.<xmlattr>.status_code"s, 401);
+      tree.put("root.<xmlattr>.query"s, req->path);
+      tree.put("root.<xmlattr>.status_message"s, "The client is not authorized. Certificate verification failed."s);
+    };
+  }
+
+  /**
+   * @brief Register GameStream launch and resume handlers.
+   *
+   * @param https_server GameStream HTTPS server to configure.
+   * @param host_audio Host audio choice shared across launches and resumes.
+   */
+  void configure_launch_routes(https_server_t &https_server, bool &host_audio) {
+    https_server.resource["^/launch$"]["GET"] = [&host_audio](auto resp, auto req) {
+      launch(host_audio, resp, req);
+    };
+    https_server.resource["^/resume$"]["GET"] = [&host_audio](auto resp, auto req) {
+      resume(host_audio, resp, req);
+    };
+  }
 
   void start() {
     platf::set_thread_name("nvhttp");
@@ -1812,67 +1931,7 @@ namespace nvhttp {
     https_server_t https_server {config::nvhttp.cert, config::nvhttp.pkey};
     http_server_t http_server;
 
-    // Verify certificates after establishing connection
-    https_server.verify = [](SSL *ssl) {
-      crypto::x509_t x509 {
-#if OPENSSL_VERSION_MAJOR >= 3
-        SSL_get1_peer_certificate(ssl)
-#else
-        SSL_get_peer_certificate(ssl)
-#endif
-      };
-      if (!x509) {
-        BOOST_LOG(info) << "unknown -- denied"sv;
-        return 0;
-      }
-
-      int verified = 0;
-
-      auto fg = util::fail_guard([&]() {
-        std::array<char, 256> subject_name;
-
-        X509_NAME_oneline(X509_get_subject_name(x509.get()), subject_name.data(), subject_name.size());
-
-        BOOST_LOG(debug) << subject_name.data() << " -- "sv << (verified ? "verified"sv : "denied"sv);
-      });
-
-      std::lock_guard lock {client_auth_mutex()};
-      auto err_str = verify_client_certificate(x509.get());
-      if (err_str) {
-        BOOST_LOG(warning) << "SSL Verification error :: "sv << err_str;
-
-        return verified;
-      }
-
-      // Check if this client is enabled
-      auto pem = crypto::pem(x509);
-      auto [enabled, client_name] = get_client_status(pem);
-      if (!enabled) {
-        BOOST_LOG(info) << "Client is disabled -- denied"sv;
-        return verified;
-      }
-
-      last_verified_client_cert = pem;
-      last_verified_client_name = client_name;
-      verified = 1;
-
-      return verified;
-    };
-
-    https_server.on_verify_failed = [](resp_https_t resp, req_https_t req) {
-      pt::ptree tree;
-      auto g = util::fail_guard([&tree, &resp]() {
-        std::ostringstream data;
-
-        pt::write_xml(data, tree);
-        resp->write(data.str());
-        resp->close_connection_after_response = true;
-      });
-
-      tree.put("root.<xmlattr>.status_code"s, 401);
-      tree.put("root.<xmlattr>.query"s, req->path);
-      tree.put("root.<xmlattr>.status_message"s, "The client is not authorized. Certificate verification failed."s);
-    };
+    configure_client_verification(https_server);
 
     https_server.default_resource["GET"] = not_found<SunshineHTTPS>;
     https_server.resource["^/serverinfo$"]["GET"] = serverinfo<SunshineHTTPS>;
@@ -1881,12 +1940,7 @@ namespace nvhttp {
     };
     https_server.resource["^/applist$"]["GET"] = applist;
     https_server.resource["^/appasset$"]["GET"] = appasset;
-    https_server.resource["^/launch$"]["GET"] = [&host_audio](auto resp, auto req) {
-      launch(host_audio, resp, req);
-    };
-    https_server.resource["^/resume$"]["GET"] = [&host_audio](auto resp, auto req) {
-      resume(host_audio, resp, req);
-    };
+    configure_launch_routes(https_server, host_audio);
     https_server.resource["^/cancel$"]["GET"] = cancel;
 
     const auto bind_address = net::get_bind_address(address_family);
@@ -2024,37 +2078,48 @@ namespace nvhttp {
     return {};
   }
 
-  /**
-   * @brief Check whether a paired client certificate is allowed to connect and return its friendly name.
-   */
-  std::pair<bool, std::string> get_client_status(const std::string_view cert_pem) {
-    const client_t &client = client_root;
-    for (const auto &named_cert : client.named_devices) {
-      if (named_cert.cert == cert_pem) {
-        return {named_cert.enabled, named_cert.name};
-      }
-    }
-    return {true, {}};
-  }
-
 #ifdef SUNSHINE_TESTS
   namespace test_support {
     std::unique_ptr<SimpleWeb::ServerBase<SunshineHTTPS>> make_https_server(
       const std::string &certificate_file,
       const std::string &private_key_file,
-      std::shared_ptr<SimpleWeb::ScopeRunner> &handler_scope
+      std::shared_ptr<SimpleWeb::ScopeRunner> &handler_scope,
+      bool launch_requests
     ) {
       /**
        * @brief Expose the production HTTPS handler scope to lifetime regression tests.
        */
-      class test_https_server_t: public SunshineHTTPSServer {
+      class test_https_server_t: public https_server_t {
       public:
-        using SunshineHTTPSServer::handler_runner;
-        using SunshineHTTPSServer::SunshineHTTPSServer;
+        using https_server_t::handler_runner;
+        using https_server_t::https_server_t;
+
+        bool host_audio = false;  ///< Host audio choice scoped to this test server.
       };
 
       auto server = std::make_unique<test_https_server_t>(certificate_file, private_key_file);
       server->resource["^/appasset$"]["GET"] = appasset;
+      if (launch_requests) {
+        configure_client_verification(*server);
+        configure_launch_routes(*server, server->host_audio);
+        // Inspect launch preparation without configuring a display or starting an app or stream.
+        server->resource["^/test-launch-session$"]["GET"] = [](resp_https_t response, req_https_t request) {
+          pt::ptree tree;
+          const auto client = authorize_launch(request, tree);
+          if (!client) {
+            response->write(tree.get<std::string>("root.<xmlattr>.status_code"));
+            return;
+          }
+          const auto session = make_launch_session(false, request->parse_query_string(), *client);
+  #ifdef __linux__
+          if (!nvhttp::bind_direct_usb_video(request->header, *session, tree)) {
+            response->write(tree.get<std::string>("root.<xmlattr>.status_code"));
+            return;
+          }
+  #endif
+          response->write(session->client_name + "\n" + session->client_cert);
+        };
+      }
       handler_scope = server->handler_runner;
       return server;
     }
